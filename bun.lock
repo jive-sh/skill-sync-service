@@ -7,7 +7,7 @@
       "devDependencies": {
         "@cloudflare/workers-types": "^4.20250204.0",
         "@jive-sh/skill-sync": "^0.7.0",
-        "@jive-sh/workflow-platform": "^0.6.1",
+        "@jive-sh/workflow-platform": "^0.6.3",
         "@simplewebauthn/server": "^14.0.3",
         "@types/bun": "1.3.14",
         "@types/react": "19.3.0",
@@ -161,7 +161,7 @@
 
     "@jive-sh/skill-sync-windows-x64": ["@jive-sh/skill-sync@0.7.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-kKvXoJYxRTywV+8IcVjHvUYY5KieTOMfyOwFGBdr4W5XGKxgS/8wDbUN0wHmQGY1wjrN7Qtub43gvzPnTjXWug=="],
 
-    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@0.6.1", "", { "peerDependencies": { "effect": "^4.0.0" } }, "sha512-oJLjud79c0CRz7Ek9Y9kP9qJbzUCS0V27PM0Ia61mIy5Xg4LvI6Cz6pmrWK/JQgOdAU/80mw7/h30KHCV8hJSA=="],
+    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@0.6.3", "", { "peerDependencies": { "effect": "^4.0.0" } }, "sha512-vZW3wYQqaBZzUkZ4at3oZBgl3Ms3c3KHu6M49OIp7nk/1VUJsIfdg4xg1tjbWLjTrPKZ4NKvZyLOJCSdr9sh4Q=="],
 
     "@jridgewell/resolve-uri": ["@jridgewell/resolve-uri@3.1.2", "", {}, "sha512-bRISgCIjP20/tbWSPWMEi54QVPRZExkuD9lJL+UIxUKtwVJA8wW1Trb1jMs1RFXo1CBTNZ/5hpC9QvmKWdopKw=="],
 
