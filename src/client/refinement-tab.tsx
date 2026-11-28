@@ -58,6 +58,11 @@ function Computer({ report, machine, source }: { readonly report: MachineRefinem
   if (report.refinement.state === "notRunning") {
     return <section className={`card machine${online ? " online" : ""}`}>{heading}<p className="empty">Not running: {report.refinement.reason}</p></section>;
   }
+  // A daemon on workflow-platform 0.3 (skill-sync before 0.8.0) reports a view without `top`, in six task buckets this
+  // dashboard no longer reads.
+  if (!("top" in report.refinement.data.view)) {
+    return <section className={`card machine${online ? " online" : ""}`}>{heading}<p className="empty">Runs a skill-sync older than 0.8.0, whose report this page no longer draws: run <code>skill-sync upgrade</code> on it.</p></section>;
+  }
   // The daemon sends exactly what the platform's view and runs give (`startSkillRefinement`); the wire carries it as an object.
   const data = report.refinement.data as unknown as WorkflowsPageData;
   return (
@@ -65,6 +70,9 @@ function Computer({ report, machine, source }: { readonly report: MachineRefinem
       <WorkflowsDashboard
         data={data}
         error={null}
+        // Skill refinement has no sub-workflow step, so the top level is the only one and every link stays on this tab.
+        path={[]}
+        hrefOf={() => "#refinement"}
         figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machine: report.machine, workflow })}`}
         header={heading}
         sourceHref={(link) => `${SOURCE_ROOT}${link.path}#L${link.line}`}
