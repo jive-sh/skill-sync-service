@@ -58,10 +58,10 @@ function Computer({ report, machine, source }: { readonly report: MachineRefinem
   if (report.refinement.state === "notRunning") {
     return <section className={`card machine${online ? " online" : ""}`}>{heading}<p className="empty">Not running: {report.refinement.reason}</p></section>;
   }
-  // A daemon on workflow-platform 0.3 (skill-sync before 0.8.0) reports a view without `top`, in six task buckets this
-  // dashboard no longer reads.
-  if (!("top" in report.refinement.data.view)) {
-    return <section className={`card machine${online ? " online" : ""}`}>{heading}<p className="empty">Runs a skill-sync older than 0.8.0, whose report this page no longer draws: run <code>skill-sync upgrade</code> on it.</p></section>;
+  // A daemon on workflow-platform 0.6 or older (skill-sync before 0.9.0) reports a view without `workflows`, grouped by
+  // phase or in six task buckets, which this dashboard no longer reads.
+  if (!("workflows" in report.refinement.data.view)) {
+    return <section className={`card machine${online ? " online" : ""}`}>{heading}<p className="empty">Runs a skill-sync older than 0.9.0, whose report this page no longer draws: run <code>skill-sync upgrade</code> on it.</p></section>;
   }
   // The daemon sends exactly what the platform's view and runs give (`startSkillRefinement`); the wire carries it as an object.
   const data = report.refinement.data as unknown as WorkflowsPageData;
@@ -76,7 +76,6 @@ function Computer({ report, machine, source }: { readonly report: MachineRefinem
         figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machine: report.machine, workflow })}`}
         header={heading}
         sourceHref={(link) => `${SOURCE_ROOT}${link.path}#L${link.line}`}
-        phaseLabel={() => "Skills"}
         setLimit={online ? (change) => source.setLimit(report.machine, change) : undefined}
       />
     </section>
