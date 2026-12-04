@@ -271,17 +271,21 @@ async function getContent(path: string, env: Env): Promise<Response> {
 }
 
 /**
- * Takes a write only if it was edited later than the version held. A refused write is answered 409 with
- * the version that won, which the daemon applies at once.
+ * Legacy writes use edit times. Conditional writes compare the current hash instead. A refused write
+ * returns 409 with the version currently held.
  */
 async function putFile(request: Request, env: Env, machine: string): Promise<Response> {
-  const body = await request.json() as Partial<PutFileRequest>;
-  const { path, editedAt } = body;
+  // The dashboard still uses the 0.7 client package, whose wire type predates the optional condition.
+  const body = await request.json() as Partial<PutFileRequest> & { readonly ifHash?: unknown };
+  const { path, editedAt, ifHash } = body;
   if (typeof path !== "string") {
     return json({ error: "path is required" }, 400);
   }
   if (typeof editedAt !== "number" || !Number.isFinite(editedAt)) {
     return json({ error: "editedAt is required; upgrade skill-sync with `skill-sync upgrade`" }, 400);
+  }
+  if (ifHash !== undefined && ifHash !== null && (typeof ifHash !== "string" || !/^[a-f0-9]{64}$/.test(ifHash))) {
+    return json({ error: "ifHash must be a SHA-256 hash or null" }, 400);
   }
 
   const badPath = invalidPathReason(path);
@@ -300,6 +304,8 @@ async function putFile(request: Request, env: Env, machine: string): Promise<Res
     }
     await env.CONTENT.put(hash, bytes);
   }
+
+  if (ifHash !== undefined) return await putFileIfHash(env, machine, { path, hash, ifHash, editedAt: Math.floor(editedAt) });
 
   // The latest edit wins: the write lands only if it was edited later than the version held, decided in
   // one statement so two machines writing at once cannot both win. The counter lives in the table rather
@@ -327,6 +333,43 @@ async function putFile(request: Request, env: Env, machine: string): Promise<Res
   await markSkill(env, skillOf(path));
   // Every connected daemon syncs now rather than at its next poll — including the writer's, whose other
   // folders need the change too.
+  await hub(env).fetch("https://hub/changed", { method: "POST" });
+  return json({ ok: true });
+}
+
+/**
+ * A write that lands only on the version it names (`PutFileRequest.ifHash`), whatever the edit times, decided in one
+ * statement so a write landing in between makes this one 409. It takes an edit time later than the version it replaces,
+ * so every daemon pulls it.
+ */
+async function putFileIfHash(env: Env, machine: string, input: { readonly path: string; readonly hash: string | null; readonly ifHash: string | null; readonly editedAt: number }): Promise<Response> {
+  const result = input.ifHash === null
+    ? await env.DB
+      .prepare(`INSERT INTO files (path, hash, seq, updated_at, updated_by, edited_at)
+                VALUES (?1, ?2, (SELECT IFNULL(MAX(seq), 0) + 1 FROM files), ?3, ?4, ?5)
+                ON CONFLICT(path) DO UPDATE SET
+                  hash = excluded.hash,
+                  seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
+                  updated_at = excluded.updated_at,
+                  updated_by = excluded.updated_by,
+                  edited_at = MAX(excluded.edited_at, files.edited_at + 1)
+                WHERE files.hash IS NULL`)
+      .bind(input.path, input.hash, Date.now(), machine, input.editedAt).run()
+    : await env.DB
+      .prepare(`UPDATE files SET
+                  hash = ?1,
+                  seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
+                  updated_at = ?2,
+                  updated_by = ?3,
+                  edited_at = MAX(?4, edited_at + 1)
+                WHERE path = ?5 AND hash = ?6`)
+      .bind(input.hash, Date.now(), machine, input.editedAt, input.path, input.ifHash).run();
+  if (result.meta.changes === 0) {
+    const current = await env.DB.prepare("SELECT hash, edited_at FROM files WHERE path = ?")
+      .bind(input.path).first<{ hash: string | null; edited_at: number }>();
+    return json({ error: "the file does not hold the version named", currentHash: current?.hash ?? null, currentEditedAt: current?.edited_at ?? 0 }, 409);
+  }
+  await markSkill(env, skillOf(input.path));
   await hub(env).fetch("https://hub/changed", { method: "POST" });
   return json({ ok: true });
 }
