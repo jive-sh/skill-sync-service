@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  DAEMON_VERSION_HEADER, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon,
+  DAEMON_VERSION_HEADER, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon, type ListSkillsResponse,
   type MachineRefinement, type MachineView, type Refinement, type SkillView, type Snapshot, type SyncedSkill,
 } from "@jive-sh/skill-sync";
 import type { Env } from "./env";
@@ -54,6 +54,8 @@ const SNAPSHOT_QUERIES = {
 } as const;
 export type SnapshotTable = keyof typeof SNAPSHOT_QUERIES;
 const SNAPSHOT_TABLES = Object.keys(SNAPSHOT_QUERIES) as SnapshotTable[];
+/** Keyed by the query too, so a deploy that changes what a table's query returns never reads rows stored in the old shape. */
+const storageKey = (table: SnapshotTable): string => `snapshot:${table}:${SNAPSHOT_QUERIES[table]}`;
 type TableRows = Record<SnapshotTable, ReadonlyArray<unknown>>;
 
 interface FolderRow {
@@ -77,9 +79,11 @@ export class Hub extends DurableObject<Env> {
   /** The last answer from npm and when to ask again; kept in memory only, so a hub that wakes asks again. */
   private published: { readonly version: string | null; readonly nextCheckAt: number } = { version: null, nextCheckAt: 0 };
   /**
-   * Each snapshot table's rows as last read, until a write to it drops them. Memory only, so a hub that
-   * wakes from hibernation reads everything again. `generations` counts the drops, so a read that was
-   * under way when its table changed is used once but not kept.
+   * Each snapshot table's rows as last read, until a write to it drops them. Also kept in this object's storage
+   * (`storageKey`), because hibernation clears memory and every daemon message wakes the hub: with a dashboard open, a
+   * memory-only cache re-read every table from D1 on nearly every message, 5.6 million rows on 2026-12-08, over D1's
+   * free daily limit. `generations` counts the drops, so a read that was under way when its table changed is used
+   * once but not kept.
    */
   private cached: Partial<TableRows> = {};
   private readonly generations = new Map<SnapshotTable, number>();
@@ -97,7 +101,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (path === "/refresh") {
       const { tables } = await request.json() as { tables?: unknown };
-      this.invalidate(Array.isArray(tables) ? SNAPSHOT_TABLES.filter((table) => tables.includes(table)) : SNAPSHOT_TABLES);
+      await this.invalidate(Array.isArray(tables) ? SNAPSHOT_TABLES.filter((table) => tables.includes(table)) : SNAPSHOT_TABLES);
       await this.broadcast();
       return new Response(null, { status: 204 });
     }
@@ -106,8 +110,31 @@ export class Hub extends DurableObject<Env> {
       const response: AddSkillResponse = { added: await this.setSkill(skill, true) };
       return Response.json(response);
     }
+    if (path === "/list-skills") return Response.json(await this.listSkills());
     if (path === "/connect") return await this.accept(request);
     return new Response("not found", { status: 404 });
+  }
+
+  /** The synced list with each skill's live file count and latest edit, for `skill-sync list`, from the snapshot's tables. */
+  private async listSkills(): Promise<ListSkillsResponse> {
+    const { synced_skills: list, files, machines } = await this.tableRows(["synced_skills", "files", "machines"]);
+    const names = new Map((machines as { machine: string; name: string }[]).map((row) => [row.machine, row.name]));
+    const bySkill = new Map<string, { edited_at: number; updated_by: string }[]>();
+    for (const row of files as { path: string; updated_by: string; edited_at: number }[]) {
+      bySkill.set(skillOf(row.path), [...(bySkill.get(skillOf(row.path)) ?? []), row]);
+    }
+    return {
+      skills: (list as { skill: string }[]).map(({ skill }) => {
+        const rows = bySkill.get(skill) ?? [];
+        const latest = rows.reduce<(typeof rows)[number] | undefined>((a, b) => (a === undefined || b.edited_at > a.edited_at ? b : a), undefined);
+        return {
+          name: skill,
+          files: rows.length,
+          editedAt: latest?.edited_at ?? null,
+          editedBy: latest === undefined ? null : names.get(latest.updated_by) ?? latest.updated_by,
+        };
+      }),
+    };
   }
 
   private async accept(request: Request): Promise<Response> {
@@ -128,11 +155,11 @@ export class Hub extends DurableObject<Env> {
       // Preferences may have changed while this machine was away; it gets them before anything else.
       send(server, { type: "prefs", folders: await prefsFor(this.env, attachment.machine) });
       // A machine that just signed in has its first token row now.
-      this.invalidate(["device_tokens"]);
+      await this.invalidate(["device_tokens"]);
       await this.broadcast();
     } else {
       // A page being opened reads everything, so nothing a write forgot to name can stay stale past a reload.
-      this.invalidate(SNAPSHOT_TABLES);
+      await this.invalidate(SNAPSHOT_TABLES);
       send(server, await this.snapshot());
       for (const refinement of await this.refinements()) send(server, refinement);
     }
@@ -155,7 +182,7 @@ export class Hub extends DurableObject<Env> {
       ? this.env.DB.prepare(`INSERT INTO synced_skills (skill, added_at) VALUES (?, ?)
                               ON CONFLICT(skill) DO UPDATE SET deleted_at = NULL`).bind(skill, Date.now())
       : this.env.DB.prepare("DELETE FROM synced_skills WHERE skill = ?").bind(skill)).run();
-    this.invalidate(["synced_skills"]);
+    await this.invalidate(["synced_skills"]);
     // The list is the same for every machine, so every connected daemon gets it.
     for (const machine of this.connectedMachines()) {
       this.toDaemons(machine, { type: "prefs", folders: await prefsFor(this.env, machine) });
@@ -173,11 +200,11 @@ export class Hub extends DurableObject<Env> {
       if (status.type === "usage") {
         const usage = accountsFrom(status.accounts);
         const sent = Array.isArray(status.accounts) ? status.accounts.length : 0;
+        const { firstReportsChanged, newSessions } = await this.saveUsage(attachment.machine, usage);
         // What was kept and dropped, so whether a daemon's accounts reach the dashboard shows in the logs.
-        console.log(`usage from ${attachment.machine} (${attachment.version ?? "version unknown"}): ${usage.length} accounts kept, ${sent - usage.length} dropped; `
-          + usage.map(describeUsage).join(", "));
-        await this.saveUsage(attachment.machine, usage);
-        this.invalidate(["account_readings", "session_first_reports"]);
+        console.log(`usage from ${attachment.machine} (${attachment.version ?? "version unknown"}): ${usage.length} accounts kept, ${sent - usage.length} dropped, `
+          + `${newSessions} sessions not recorded before; ` + usage.map(describeUsage).join(", "));
+        await this.invalidate(firstReportsChanged ? ["account_readings", "session_first_reports"] : ["account_readings"]);
         await this.broadcast();
         return;
       }
@@ -203,7 +230,7 @@ export class Hub extends DurableObject<Env> {
         status.activity ?? null, Date.now(), status.activity ?? null,
         attachment.machine, status.folder,
       ).run();
-      this.invalidate(["folders"]);
+      await this.invalidate(["folders"]);
       await this.broadcast();
       return;
     }
@@ -212,7 +239,7 @@ export class Hub extends DurableObject<Env> {
     if (change.type === "setFolder") {
       await this.env.DB.prepare("UPDATE folders SET enabled = ? WHERE machine = ? AND path = ?")
         .bind(change.enabled ? 1 : 0, change.machine, change.path).run();
-      this.invalidate(["folders"]);
+      await this.invalidate(["folders"]);
       this.toDaemons(change.machine, { type: "prefs", folders: await prefsFor(this.env, change.machine) });
     } else if (change.type === "setSkill") {
       await this.setSkill(change.skill, change.synced);
@@ -228,7 +255,7 @@ export class Hub extends DurableObject<Env> {
         ? this.env.DB.prepare("DELETE FROM machines WHERE machine = ?").bind(change.machine)
         : this.env.DB.prepare("INSERT INTO machines (machine, name) VALUES (?, ?) ON CONFLICT(machine) DO UPDATE SET name = excluded.name")
           .bind(change.machine, name)).run();
-      this.invalidate(["machines"]);
+      await this.invalidate(["machines"]);
       await this.broadcast();
       return;
     } else {
@@ -241,18 +268,29 @@ export class Hub extends DurableObject<Env> {
    * The machine's latest reading of each account, replacing the last one; a folder it no longer sends is
    * gone from the machine, so its row goes too. Each session it is the first to report is recorded as
    * first reported by it, which decides where a session copied to another machine counts (`groupAccounts`).
+   *
+   * Only sessions not yet recorded are sent to D1: a daemon reports every session of the last 30 days each time a
+   * figure changes, and checking each against the table cost a row read per session per report.
    */
-  private async saveUsage(machine: string, usage: ReadonlyArray<AccountUsage>): Promise<void> {
+  private async saveUsage(machine: string, usage: ReadonlyArray<AccountUsage>): Promise<{ readonly firstReportsChanged: boolean; readonly newSessions: number }> {
     const now = Date.now();
+    const { session_first_reports: recorded } = await this.tableRows(["session_first_reports"]);
+    const known = new Set((recorded as { tool: AccountUsage["tool"]; session_id: string }[])
+      .map((row) => sessionKey({ tool: row.tool, id: row.session_id })));
     const sessions = usage.flatMap((account) => account.local.state === "spend" || account.local.state === "tokens"
       ? account.local.sessions.map((session) => ({ tool: account.tool, id: session.id }))
-      : []);
-    await this.env.DB.batch([
-      this.env.DB.prepare(`INSERT INTO session_first_reports (tool, session_id, machine, reported_at)
-                            SELECT json_extract(value, '$.tool'), json_extract(value, '$.id'), ?, ? FROM json_each(?) WHERE true
-                            ON CONFLICT(tool, session_id) DO NOTHING`).bind(machine, now, JSON.stringify(sessions)),
+      : []).filter((session) => !known.has(sessionKey(session)));
+    const firstReports = [
+      ...(sessions.length === 0 ? [] : [
+        this.env.DB.prepare(`INSERT INTO session_first_reports (tool, session_id, machine, reported_at)
+                              SELECT json_extract(value, '$.tool'), json_extract(value, '$.id'), ?, ? FROM json_each(?) WHERE true
+                              ON CONFLICT(tool, session_id) DO NOTHING`).bind(machine, now, JSON.stringify(sessions)),
+      ]),
       // Past every tool's period, a session counts nowhere, so who reported it first no longer matters.
       this.env.DB.prepare("DELETE FROM session_first_reports WHERE reported_at < ?").bind(now - SESSION_FIRST_REPORT_KEPT_MS),
+    ];
+    const results = await this.env.DB.batch([
+      ...firstReports,
       this.env.DB.prepare("DELETE FROM account_readings WHERE machine = ? AND home NOT IN (SELECT value FROM json_each(?))")
         .bind(machine, JSON.stringify(usage.map((account) => account.home))),
       ...usage.map((account) => this.env.DB.prepare(
@@ -260,6 +298,7 @@ export class Hub extends DurableObject<Env> {
          ON CONFLICT(machine, home) DO UPDATE SET usage = excluded.usage, reported_at = excluded.reported_at`,
       ).bind(machine, account.home, JSON.stringify(account), now)),
     ]);
+    return { firstReportsChanged: results.slice(0, firstReports.length).some((result) => result.meta.changes > 0), newSessions: sessions.length };
   }
 
   /** Every machine's last refinement report, as dashboards are sent them. */
@@ -300,31 +339,66 @@ export class Hub extends DurableObject<Env> {
       await this.env.DB.prepare(`UPDATE device_tokens SET last_seen = ?1 WHERE token_hash =
                                    (SELECT token_hash FROM device_tokens WHERE machine = ?2 ORDER BY last_seen DESC LIMIT 1)`)
         .bind(Date.now(), attachment.machine).run();
-      this.invalidate(["device_tokens"]);
+      await this.invalidate(["device_tokens"]);
     }
     await this.broadcast(ws);
   }
 
-  private invalidate(tables: ReadonlyArray<SnapshotTable>): void {
+  private async invalidate(tables: ReadonlyArray<SnapshotTable>): Promise<void> {
     for (const table of tables) {
       delete this.cached[table];
       this.generations.set(table, (this.generations.get(table) ?? 0) + 1);
     }
+    await this.ctx.storage.delete(tables.map(storageKey));
   }
 
-  /** Every snapshot table's rows: the cached ones as they are, the rest read in one batch. */
-  private async tableRows(): Promise<TableRows> {
-    const cached = { ...this.cached };
-    const missing = SNAPSHOT_TABLES.filter((table) => cached[table] === undefined);
-    if (missing.length === 0) return cached as TableRows;
-    const started = new Map(missing.map((table) => [table, this.generations.get(table) ?? 0]));
-    const results = await this.env.DB.batch(missing.map((table) => this.env.DB.prepare(SNAPSHOT_QUERIES[table])));
-    const read: Partial<TableRows> = {};
-    missing.forEach((table, index) => {
-      read[table] = results[index]?.results ?? [];
-      if (this.generations.get(table) === started.get(table)) this.cached[table] = read[table];
-    });
-    return { ...cached, ...read } as TableRows;
+  /**
+   * The rows of each table named, from memory, else from this object's storage, else read from D1 in one batch. What
+   * D1 returns is kept in both, so a hub woken from hibernation by a daemon's message reads D1 only for tables a write
+   * has changed since.
+   */
+  private async tableRows<T extends SnapshotTable>(tables: ReadonlyArray<T>): Promise<Pick<TableRows, T>> {
+    const started = new Map(tables.map((table) => [table, this.generations.get(table) ?? 0]));
+    const rows: Partial<TableRows> = {};
+    const notInMemory: T[] = [];
+    for (const table of tables) {
+      const held = this.cached[table];
+      if (held === undefined) notInMemory.push(table);
+      else rows[table] = held;
+    }
+    const stored = notInMemory.length === 0 ? new Map<string, ReadonlyArray<unknown>>()
+      : await this.ctx.storage.get<ReadonlyArray<unknown>>(notInMemory.map(storageKey));
+    const missing: T[] = [];
+    for (const table of notInMemory) {
+      const held = stored.get(storageKey(table));
+      if (held === undefined) {
+        missing.push(table);
+        continue;
+      }
+      rows[table] = held;
+      if (this.generations.get(table) === started.get(table)) this.cached[table] = held;
+    }
+    if (missing.length > 0) {
+      const results = await this.env.DB.batch(missing.map((table) => this.env.DB.prepare(SNAPSHOT_QUERIES[table])));
+      // Which tables a wake or write cost, so what this cache saves shows in the logs.
+      console.log(`snapshot tables read from D1: ${missing.map((table, index) => `${table} (${results[index]?.meta.rows_read ?? "?"} rows)`).join(", ")}`);
+      const kept: Record<string, ReadonlyArray<unknown>> = {};
+      missing.forEach((table, index) => {
+        const read = results[index]?.results ?? [];
+        rows[table] = read;
+        // A table written while it was being read is used once but not kept.
+        if (this.generations.get(table) !== started.get(table)) return;
+        this.cached[table] = read;
+        kept[storageKey(table)] = read;
+      });
+      try {
+        if (Object.keys(kept).length > 0) await this.ctx.storage.put(kept);
+      } catch (cause) {
+        // Over the 8 MB a stored value may hold: kept in memory only, so it is read from D1 again after the next wake.
+        console.error(`could not store the snapshot cache: ${cause instanceof Error ? cause.message : String(cause)}`);
+      }
+    }
+    return rows as Pick<TableRows, T>;
   }
 
   private toDaemons(machine: string | undefined, message: HubToDaemon): void {
@@ -347,7 +421,7 @@ export class Hub extends DurableObject<Env> {
         .map((ws) => ws.deserializeAttachment() as DaemonAttachment)
         .map((attachment) => [attachment.machine, attachment] as const),
     );
-    const { device_tokens: tokens, folders, skills, files, machines: renamed, synced_skills: list, account_readings: readings, session_first_reports: sessionFirstReports } = await this.tableRows();
+    const { device_tokens: tokens, folders, skills, files, machines: renamed, synced_skills: list, account_readings: readings, session_first_reports: sessionFirstReports } = await this.tableRows(SNAPSHOT_TABLES);
     // Checked again on the way out: a row from a daemon before 0.7.0 holds counts rather than sessions, and is left out.
     const accountReadings: MachineAccountReading[] = (readings as { machine: string; usage: string; reported_at: number }[])
       .flatMap((row) => accountsFrom([JSON.parse(row.usage)]).map((usage) => ({ machine: row.machine, reportedAt: row.reported_at, usage })));

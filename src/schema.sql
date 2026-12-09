@@ -122,6 +122,9 @@ CREATE TABLE IF NOT EXISTS session_first_reports (
   PRIMARY KEY (tool, session_id)
 );
 
+-- The hub deletes expired rows on every usage report; without this index each delete read the whole table.
+CREATE INDEX IF NOT EXISTS session_first_reports_by_reported_at ON session_first_reports(reported_at);
+
 -- Open requests to sign a machine in (`sign-in-requests.ts`). The page that approves one is addressed by
 -- `request_id`; the daemon that opened it claims it with a secret stored here only as its SHA-256. A passkey
 -- sets `approved_at`; the claim then mints the machine's token and deletes the row, so each request yields

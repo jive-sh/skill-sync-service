@@ -1,5 +1,5 @@
 import {
-  invalidPathReason, isSkillName, skillOf, type FoldersRequest, type FoldersResponse, type ListFilesResponse, type ListSkillsResponse,
+  invalidPathReason, isSkillName, skillOf, type FoldersRequest, type FoldersResponse, type ListFilesResponse,
   type MachineMismatch, type PutFileRequest, MACHINE_HEADER, MACHINE_MISMATCH_STATUS,
 } from "@jive-sh/skill-sync";
 import { loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
@@ -190,9 +190,9 @@ async function registerFolders(request: Request, env: Env, machine: string): Pro
   const results = await env.DB.batch([
     env.DB.prepare("DELETE FROM folders WHERE machine = ? AND path NOT IN (SELECT value FROM json_each(?))")
       .bind(machine, JSON.stringify(folders.map((folder) => folder.path))),
-    env.DB.prepare(`DELETE FROM skills WHERE machine = ? AND NOT EXISTS (
-                      SELECT 1 FROM json_each(?) AS reported
-                      WHERE json_extract(reported.value, '$[0]') = skills.folder AND json_extract(reported.value, '$[1]') = skills.skill)`)
+    // NOT IN builds the reported list once; a correlated NOT EXISTS walked it again for every row, reading rows × skills.
+    env.DB.prepare(`DELETE FROM skills WHERE machine = ? AND (folder, skill) NOT IN (
+                      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`)
       .bind(machine, JSON.stringify(reported)),
     ...folders.flatMap((folder) => [
       env.DB.prepare(`INSERT INTO folders (machine, path, enabled, detected_at) VALUES (?, ?, 0, ?)
@@ -229,7 +229,6 @@ async function listFiles(url: URL, env: Env): Promise<Response> {
   return json(body);
 }
 
-/** The synced list with each skill's live file count and latest edit, for `skill-sync list`. */
 /**
  * `PUT /skills/<name>`: puts a skill on the synced list, as ticking it on the dashboard does. For an agent
  * that has just written a skill, through `skill-sync add`. The daemon checks the skill's files before
@@ -243,25 +242,9 @@ async function addSkill(path: string, env: Env): Promise<Response> {
   return await hub(env).fetch("https://hub/add-skill", { method: "POST", body: JSON.stringify({ skill }) });
 }
 
+/** The synced list with each skill's live file count and latest edit, for `skill-sync list`: the hub holds every table it needs. */
 async function listSkills(env: Env): Promise<Response> {
-  const [list, files] = await env.DB.batch([
-    env.DB.prepare("SELECT skill FROM synced_skills WHERE deleted_at IS NULL ORDER BY skill"),
-    env.DB.prepare(`SELECT files.path, files.edited_at, COALESCE(machines.name, files.updated_by) AS edited_by
-                    FROM files LEFT JOIN machines ON machines.machine = files.updated_by
-                    WHERE files.hash IS NOT NULL`),
-  ]);
-  const bySkill = new Map<string, { path: string; edited_at: number; edited_by: string }[]>();
-  for (const row of (files?.results ?? []) as { path: string; edited_at: number; edited_by: string }[]) {
-    bySkill.set(skillOf(row.path), [...(bySkill.get(skillOf(row.path)) ?? []), row]);
-  }
-  const body: ListSkillsResponse = {
-    skills: ((list?.results ?? []) as { skill: string }[]).map(({ skill }) => {
-      const rows = bySkill.get(skill) ?? [];
-      const latest = rows.reduce<(typeof rows)[number] | undefined>((a, b) => (a === undefined || b.edited_at > a.edited_at ? b : a), undefined);
-      return { name: skill, files: rows.length, editedAt: latest?.edited_at ?? null, editedBy: latest?.edited_by ?? null };
-    }),
-  };
-  return json(body);
+  return await hub(env).fetch("https://hub/list-skills");
 }
 
 async function getContent(path: string, env: Env): Promise<Response> {
