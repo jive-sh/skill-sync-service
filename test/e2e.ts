@@ -446,6 +446,40 @@ check("a page opened later gets each machine's last report, an offline machine's
 laterPage.close();
 daemonS.close();
 
+// Discord bot token: the hub passes it to that machine's daemon and keeps it nowhere; it refuses one for an offline machine,
+// for a daemon too old to take one, and text that is no token. The daemon's report of its bot reaches the page, and lasts as
+// long as its connection.
+// Shaped to pass the check, not as a real token is: push protection refuses one that looks real.
+const DISCORD_TOKEN = `not-a-real-bot-token.${"x".repeat(50)}`;
+const notDelivered = () => snapshots.filter((message) => message.type === "discordBotTokenNotDelivered");
+const setToken = async (machine: string, token: string) => {
+  dashboard.send(JSON.stringify({ type: "setDiscordBotToken", machine, token }));
+  await Bun.sleep(500);
+};
+const daemonD = await daemon("D", "0.25.0");
+const tokensToD: any[] = [];
+daemonD.onmessage = (event) => { const message = JSON.parse(String(event.data)); if (message.type === "setDiscordBotToken") tokensToD.push(message); };
+await setToken("D", DISCORD_TOKEN);
+check("a daemon that never said which bot it has gets no token, and the page says why", tokensToD.length === 0 && notDelivered().at(-1)?.reason.includes("before 0.25.0"), notDelivered().at(-1));
+daemonD.send(JSON.stringify({ type: "discordBot", bot: { state: "none" } }));
+await Bun.sleep(500);
+check("a daemon with no bot shows none", JSON.stringify(machineView("D")?.discordBot) === JSON.stringify({ state: "none" }), machineView("D"));
+await setToken("D", DISCORD_TOKEN);
+check("a token set on the page reaches that machine's daemon as it was typed", JSON.stringify(tokensToD) === JSON.stringify([{ type: "setDiscordBotToken", token: DISCORD_TOKEN }]), tokensToD.length);
+await setToken("Q", DISCORD_TOKEN);
+check("one for an offline machine is refused, and the page says so", notDelivered().at(-1)?.machine === "Q" && notDelivered().at(-1)?.reason.includes("offline"), notDelivered().at(-1));
+await setToken("D", "not a token");
+check("text that is no token never reaches the daemon", tokensToD.length === 1 && notDelivered().at(-1)?.reason.includes("not a Discord bot token"), notDelivered().at(-1));
+daemonD.send(JSON.stringify({ type: "discordBot", bot: { state: "valid", name: "Jive", applicationId: "1535369508280078396" } }));
+await Bun.sleep(500);
+check("the bot the daemon reports is shown", JSON.stringify(machineView("D")?.discordBot) === JSON.stringify({ state: "valid", name: "Jive", applicationId: "1535369508280078396" }), machineView("D"));
+daemonD.send(JSON.stringify({ type: "discordBot", bot: { state: "valid", name: "Jive", applicationId: "javascript:alert(1)" } }));
+await Bun.sleep(500);
+check("a report whose application id is no id is dropped", machineView("D")?.discordBot?.applicationId === "1535369508280078396", machineView("D"));
+daemonD.close();
+await Bun.sleep(500);
+check("an offline machine shows no bot", machineView("D")?.discordBot === null, machineView("D"));
+
 dashboard.close();
 console.log(failed === 0 ? "all passed" : `${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

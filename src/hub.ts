@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  DAEMON_VERSION_HEADER, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon, type ListSkillsResponse,
+  DAEMON_VERSION_HEADER, isDiscordBotToken, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type DiscordBot, type DiscordBotTokenNotDelivered, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon, type ListSkillsResponse,
   type MachineRefinement, type MachineView, type Refinement, type SkillView, type Snapshot, type SyncedSkill,
 } from "@jive-sh/skill-sync";
 import type { Env } from "./env";
@@ -19,11 +19,15 @@ import { accountsFrom, groupAccounts, sessionKey } from "./usage";
  * nothing in this object trusts the client to say which machine it is.
  */
 
-/** `version` is what the daemon said it runs when it connected; absent from daemons before 0.4.6. */
+/**
+ * `version` is what the daemon said it runs when it connected; absent from daemons before 0.4.6. `discordBot` is the Discord
+ * bot it last reported, kept on its connection alone, so nothing of it outlives the connection; absent before 0.25.0.
+ */
 type DaemonAttachment = {
   readonly kind: "daemon";
   readonly machine: string;
   readonly version?: string;
+  readonly discordBot?: DiscordBot;
 };
 type Attachment = DaemonAttachment | { readonly kind: "dashboard" };
 
@@ -234,6 +238,13 @@ export class Hub extends DurableObject<Env> {
         for (const ws of this.ctx.getWebSockets("dashboard")) send(ws, reported);
         return;
       }
+      if (status.type === "discordBot") {
+        const bot = discordBotFrom(status.bot);
+        if (bot === undefined) return;
+        ws.serializeAttachment({ ...attachment, discordBot: bot } satisfies DaemonAttachment);
+        await this.broadcast();
+        return;
+      }
       if (status.type !== "status") return;
       await this.env.DB.prepare(
         `UPDATE folders SET state = ?, detail = ?,
@@ -262,6 +273,21 @@ export class Hub extends DurableObject<Env> {
     } else if (change.type === "setLimit") {
       // The daemon applies it and reports its limits again, which is what the dashboard then shows.
       this.toDaemons(change.machine, { type: "setLimit", workflow: change.workflow, limit: change.limit, value: change.value });
+      return;
+    } else if (change.type === "setDiscordBotToken") {
+      // Passed straight to the machine's daemon and kept nowhere: not in D1, this object's storage or a log.
+      const daemons = this.ctx.getWebSockets(`machine:${change.machine}`);
+      const token = typeof change.token === "string" ? change.token.trim() : "";
+      const refusal = !isDiscordBotToken(token) ? "that is not a Discord bot token: copy it from the Bot page of the application"
+        : daemons.length === 0 ? "the machine is offline, so the token was not sent and nothing kept it: set it again once its daemon is running"
+        // A daemon that takes tokens says which bot it has as it connects; one that never said would drop it.
+        : !daemons.some((d) => (d.deserializeAttachment() as DaemonAttachment).discordBot !== undefined) ? "its daemon runs a version before 0.25.0, which takes no Discord bot token: it updates itself within minutes"
+        : null;
+      if (refusal !== null) {
+        send(ws, { type: "discordBotTokenNotDelivered", machine: change.machine, reason: refusal } satisfies DiscordBotTokenNotDelivered);
+        return;
+      }
+      this.toDaemons(change.machine, { type: "setDiscordBotToken", token });
       return;
     } else if (change.type === "renameMachine") {
       // A name is display only, so nothing goes to the daemon; an empty one restores the machine name.
@@ -459,6 +485,7 @@ export class Hub extends DurableObject<Env> {
       name: names.get(machine) ?? machine,
       online: online.has(machine),
       daemonVersion: online.get(machine)?.version ?? null,
+      discordBot: online.get(machine)?.discordBot ?? null,
       lastSeen: lastSeen.get(machine) ?? null,
       folders: folderRows.filter((row) => row.machine === machine).map((row) => ({
         path: row.path,
@@ -527,6 +554,18 @@ function refinementFrom(value: unknown): Refinement | undefined {
   if (typeof d !== "object" || d === null || typeof d.view !== "object" || d.view === null || !Array.isArray(d.runsNow)
     || typeof d.figures !== "object" || d.figures === null || typeof d.cpu !== "object" || d.cpu === null) return undefined;
   return { state: "running", data: r.data as Extract<Refinement, { state: "running" }>["data"] };
+}
+
+/** A daemon's Discord bot report, if it has the shape the dashboard reads; an application id is digits, as an invite link needs. */
+function discordBotFrom(value: unknown): DiscordBot | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const b = value as { state?: unknown; name?: unknown; applicationId?: unknown; reason?: unknown };
+  if (b.state === "none") return { state: "none" };
+  if (b.state === "invalid" && typeof b.reason === "string") return { state: "invalid", reason: b.reason.slice(0, 500) };
+  if (b.state === "valid" && typeof b.name === "string" && typeof b.applicationId === "string" && /^\d{1,20}$/.test(b.applicationId)) {
+    return { state: "valid", name: b.name.slice(0, 100), applicationId: b.applicationId };
+  }
+  return undefined;
 }
 
 /**

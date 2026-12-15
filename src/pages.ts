@@ -7,6 +7,11 @@
  * WebSocket APIs directly, so there is no client library to ship or keep current.
  */
 
+import { discordInviteLink } from "@jive-sh/skill-sync";
+
+/** The invite link with a placeholder the page puts each bot's application id in: the link is the package's to build. */
+const INVITE_LINK_TEMPLATE = discordInviteLink("APPLICATION_ID");
+
 /**
  * The page scripts below live inside template literals, so every backslash meant for the browser is
  * written twice: `/^(\\d+)/` here reaches the page as `/^(\d+)/`. A single one is eaten by TypeScript.
@@ -208,6 +213,7 @@ export const dashboardPage = (version: string): Response => new Response(
  nav.tabs{display:flex;gap:.2rem;border-bottom:1px solid var(--line);margin-bottom:1.2rem}
  nav.tabs button{border:none;border-bottom:3px solid transparent;border-radius:0;font-size:.95rem;padding:.45rem .9rem;color:var(--muted)}
  nav.tabs button[aria-selected="true"]{border-bottom-color:currentColor;color:var(--fg);font-weight:600}
+ .discord{margin:.5rem 0 .2rem 1.2rem} .discord input{font-size:.82rem;padding:.15rem .4rem;border-radius:.3rem;border:1px solid var(--line);background:var(--bg);color:inherit;min-width:16rem}
  .folder>details>summary{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap}
  #accounts{overflow-x:auto} .nowrap{white-space:nowrap}
 </style></head><body><main>
@@ -273,6 +279,15 @@ const tilde = (path) => {
 /** The machine being renamed, and what has been typed so far — kept across re-renders from new snapshots. */
 let editing = null, draft = "";
 let socket, snapshot, retry = 1000;
+/**
+ * A Discord bot token typed for each machine until it is sent, and the machine whose field has the cursor, so a new
+ * snapshot redrawing the page loses neither. Kept in this page alone; once sent, it is forgotten here.
+ */
+const tokenDrafts = new Map();
+let tokenFocus = null;
+/** What became of the last token sent for each machine, until its daemon reports: sent and being checked, or why not. */
+const tokenNotes = new Map();
+const inviteLink = (applicationId) => ${JSON.stringify(INVITE_LINK_TEMPLATE)}.replace("APPLICATION_ID", encodeURIComponent(applicationId));
 
 function folderState(machine, folder) {
   if (!folder.enabled) return ["not syncing", ""];
@@ -311,6 +326,7 @@ function renderMachines(shared) {
         el("span", { class: "muted small", style: "font-weight:normal" },
           machine.online ? "daemon running" : "offline · last seen " + ago(machine.lastSeen)),
         machine.online ? daemonVersion(machine.daemonVersion) : null),
+      discordBotRow(machine),
       ...(machine.folders.length === 0 ? [el("p", { class: "empty" }, "No skills folders reported yet.")] : []),
       ...machine.folders.map((folder) => {
         const [text, tone] = folderState(machine, folder);
@@ -512,6 +528,45 @@ function daemonVersion(version) {
     version + (behind ? " (update pending)" : ""));
 }
 
+/**
+ * The machine's Discord bot, which its comment watch reads and answers as: who Discord says it is, with the link that adds it
+ * to a server, or why there is none; and a field that sends a token to the machine's daemon, which keeps it. The hub passes
+ * the token on and keeps nothing; an offline machine gets none.
+ */
+function discordBotRow(machine) {
+  const bot = machine.discordBot;
+  const note = tokenNotes.get(machine.machine);
+  const status = !machine.online ? [el("span", { class: "muted small" }, "set while the computer is online")]
+    : bot === null ? [el("span", { class: "muted small" }, "its daemon is older than 0.25.0 and takes none; it updates itself")]
+    : bot.state === "none" ? [el("span", { class: "muted small" }, "none set")]
+    : bot.state === "invalid" ? [el("span", { class: "warn small" }, "Discord refuses it: " + bot.reason)]
+    : [el("span", { class: "ok small" }, bot.name), el("a", { class: "small", href: inviteLink(bot.applicationId), target: "_blank", rel: "noopener" }, "Add " + bot.name + " to a server")];
+  const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "paste the bot's token", "aria-label": "Discord bot token for " + machine.name });
+  input.value = tokenDrafts.get(machine.machine) ?? "";
+  input.disabled = !machine.online || bot === null;
+  input.oninput = () => { tokenDrafts.set(machine.machine, input.value); };
+  input.onfocus = () => { tokenFocus = machine.machine; };
+  input.onblur = () => { if (tokenFocus === machine.machine) tokenFocus = null; };
+  const send = () => {
+    const token = input.value.trim();
+    if (token === "" || socket?.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "setDiscordBotToken", machine: machine.machine, token }));
+    tokenDrafts.delete(machine.machine);
+    tokenFocus = null;
+    const sent = { tone: "muted", text: "sent: its daemon is checking it with Discord" };
+    tokenNotes.set(machine.machine, sent);
+    // The same bot again changes nothing the snapshot shows, so the note also goes by itself.
+    setTimeout(() => { if (tokenNotes.get(machine.machine) === sent) { tokenNotes.delete(machine.machine); render(); } }, 15000);
+    render();
+  };
+  input.onkeydown = (event) => { if (event.key === "Enter") send(); };
+  if (tokenFocus === machine.machine) setTimeout(() => input.focus());
+  const button = el("button", { class: "rename", onclick: send }, "Set");
+  button.disabled = input.disabled;
+  return el("div", { class: "row discord" }, el("span", { class: "small" }, "Discord bot"), ...status, input, button,
+    note === undefined ? null : el("span", { class: note.tone + " small" }, note.text));
+}
+
 /** The machine's display name with a Rename button, or the input while it is being renamed. */
 function machineName(machine) {
   if (editing !== machine.machine) {
@@ -584,8 +639,14 @@ function connect() {
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if (message.type === "refinement") { refinements.set(message.machine, message); refinementChanged(); return; }
+    if (message.type === "discordBotTokenNotDelivered") { tokenNotes.set(message.machine, { tone: "warn", text: message.reason }); render(); return; }
     if (message.type !== "snapshot") return;
     if (message.version !== VERSION && reloadAllowed()) { location.reload(); return; }
+    // A report from a daemon answers the token sent to it.
+    for (const machine of message.machines) {
+      const before = snapshot?.machines.find((m) => m.machine === machine.machine)?.discordBot;
+      if (tokenNotes.get(machine.machine)?.tone === "muted" && JSON.stringify(before) !== JSON.stringify(machine.discordBot)) tokenNotes.delete(machine.machine);
+    }
     snapshot = message; render(); refinementChanged();
   };
   socket.onclose = () => {
