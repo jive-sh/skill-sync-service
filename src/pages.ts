@@ -9,8 +9,9 @@
 
 import { discordInviteLink } from "@jive-sh/skill-sync";
 
-/** The invite link with a placeholder the page puts each bot's application id in: the link is the package's to build. */
-const INVITE_LINK_TEMPLATE = discordInviteLink("APPLICATION_ID");
+/** The package sets the permissions. Each bot's application ID arrives later, over the dashboard socket. */
+const APPLICATION_ID_PLACEHOLDER = "APPLICATION_ID";
+const INVITE_LINK_TEMPLATE = discordInviteLink(APPLICATION_ID_PLACEHOLDER);
 
 /**
  * The page scripts below live inside template literals, so every backslash meant for the browser is
@@ -287,7 +288,7 @@ const tokenDrafts = new Map();
 let tokenFocus = null;
 /** What became of the last token sent for each machine, until its daemon reports: sent and being checked, or why not. */
 const tokenNotes = new Map();
-const inviteLink = (applicationId) => ${JSON.stringify(INVITE_LINK_TEMPLATE)}.replace("APPLICATION_ID", encodeURIComponent(applicationId));
+const inviteLink = (applicationId) => ${JSON.stringify(INVITE_LINK_TEMPLATE)}.replace(${JSON.stringify(APPLICATION_ID_PLACEHOLDER)}, encodeURIComponent(applicationId));
 
 function folderState(machine, folder) {
   if (!folder.enabled) return ["not syncing", ""];
