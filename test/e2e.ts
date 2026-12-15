@@ -456,7 +456,10 @@ const setToken = async (machine: string, token: string) => {
   dashboard.send(JSON.stringify({ type: "setDiscordBotToken", machine, token }));
   await Bun.sleep(500);
 };
-const daemonD = await daemon("D", "0.25.0");
+const daemonD = new WebSocket(`${E.replace("http", "ws")}/daemon`, {
+  headers: { ...headers("D"), authorization: `Bearer ${issued}`, [DAEMON_VERSION_HEADER]: "0.30.0" },
+} as never);
+await new Promise((resolve, reject) => { daemonD.onopen = resolve; daemonD.onerror = reject; });
 const tokensToD: any[] = [];
 daemonD.onmessage = (event) => { const message = JSON.parse(String(event.data)); if (message.type === "setDiscordBotToken") tokensToD.push(message); };
 await setToken("D", DISCORD_TOKEN);
@@ -476,8 +479,47 @@ check("the bot the daemon reports is shown", JSON.stringify(machineView("D")?.di
 daemonD.send(JSON.stringify({ type: "discordBot", bot: { state: "valid", name: "Jive", applicationId: "javascript:alert(1)" } }));
 await Bun.sleep(500);
 check("a report whose application id is no id is dropped", machineView("D")?.discordBot?.applicationId === "1535369508280078396", machineView("D"));
+
+// DEV_TOKEN has no session row. Use a disposable session in the same local database as the signed-in daemon.
+const slackSession = crypto.randomUUID();
+const seeded = Bun.spawnSync(["bunx", "wrangler", "d1", "execute", "jive-skill-sync-db", "--local", "--persist-to", join(import.meta.dir, "../.e2e/state"),
+  "--command", `INSERT INTO sessions VALUES ('${await sha256(slackSession)}', 0, ${Date.now() + 60_000})`], { cwd: join(import.meta.dir, "..") });
+check("the local dashboard has a session for Slack setup", seeded.exitCode === 0);
+const slackCookie = cookie.split("=")[0] + "=" + slackSession;
+const setupPage = new WebSocket(`${E.replace("http", "ws")}/dashboard/live`, { headers: { cookie: slackCookie, origin: E } } as never);
+const setupMessages: { type: string; machines?: { machine: string; slackConnection?: string }[] }[] = [];
+setupPage.onmessage = (event) => setupMessages.push(JSON.parse(String(event.data)));
+await new Promise((resolve, reject) => { setupPage.onopen = resolve; setupPage.onerror = reject; });
+const slackTokens = { botToken: "xoxb-" + "b".repeat(30), userToken: "xoxp-" + "p".repeat(30) };
+const slackToD: string[] = [];
+daemonD.addEventListener("message", (event) => {
+  if (JSON.parse(String(event.data)).type === "setSlackTokens") slackToD.push(String(event.data));
+});
+daemonD.send(JSON.stringify({ type: "slackBot", bot: { state: "none" } }));
+await Bun.sleep(500);
+const slackConnection = setupMessages.filter((m) => m.type === "snapshot").at(-1)?.machines?.find((m) => m.machine === "D")?.slackConnection;
+const setSlack = JSON.stringify({ type: "setSlackTokens", machine: "D", slackConnection, ...slackTokens });
+setupPage.send(setSlack);
+await Bun.sleep(500);
+check("the dashboard sends the Slack pair to the selected daemon", slackToD.length === 1 &&
+  slackToD[0] === JSON.stringify({ type: "setSlackTokens", ...slackTokens }), slackToD.length);
+daemonD.send(JSON.stringify({ type: "slackBot", bot: { state: "valid", name: "watch", teamId: "TONE", ...slackTokens } }));
+await Bun.sleep(500);
+check("both bot identities remain visible", machineView("D")?.slackBot?.teamId === "TONE" &&
+  machineView("D")?.discordBot?.applicationId === "1535369508280078396", machineView("D")?.slackBot?.teamId);
+await fetch(`${E}/logout`, { method: "POST", headers: { cookie: slackCookie }, redirect: "manual" });
+setupPage.send(setSlack);
+await Bun.sleep(500);
+check("logging out prevents delivery over an open dashboard", slackToD.length === 1 &&
+  setupMessages.at(-1)?.type === "slackTokensNotDelivered");
+check("only the sender sees the refusal", !snapshots.some((m) => m.type === "slackTokensNotDelivered"));
+const visible = JSON.stringify([snapshots, setupMessages]);
+check("neither dashboard sees tokens or sign-in hashes", [...Object.values(slackTokens), slackSession, issued, await sha256(issued),
+  await sha256(slackSession)].every((value) => !visible.includes(value)));
+setupPage.close();
 daemonD.close();
 await Bun.sleep(500);
+check("disconnecting clears the Slack identity", machineView("D")?.slackBot === null, machineView("D"));
 check("an offline machine shows no bot", machineView("D")?.discordBot === null, machineView("D"));
 
 dashboard.close();

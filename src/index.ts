@@ -7,7 +7,7 @@ import type { Env } from "./env";
 import { refinementFigures, type SnapshotTable } from "./hub";
 import { approvePage, dashboardPage, registerPage, signInPage } from "./pages";
 import { prefsFor, SKILL_OF_PATH } from "./prefs";
-import { devSessionCookie, endSession, hasSession } from "./session";
+import { devSessionCookie, endSession, hasSession, readDeviceToken } from "./session";
 import { approveSignInRequest, claimSignInRequest, createSignInRequest, openSignInRequest } from "./sign-in-requests";
 import { json, sha256Bytes, sha256Hex } from "./util";
 
@@ -121,7 +121,7 @@ type Caller =
  * name from the header, since it belongs to no machine.
  */
 async function authorized(request: Request, env: Env): Promise<Caller> {
-  const presented = request.headers.get("authorization")?.replace(/^Bearer /, "");
+  const presented = readDeviceToken(request);
   if (!presented) return { kind: "unauthorized" };
   const configured = request.headers.get(MACHINE_HEADER);
   if (env.DEV_TOKEN && presented === env.DEV_TOKEN) return { kind: "machine", machine: configured ?? "dev" };
@@ -379,7 +379,7 @@ async function markSkill(env: Env, skill: string): Promise<void> {
  * would otherwise keep working forever, and nothing here would ever notice.
  */
 async function revokeToken(request: Request, env: Env): Promise<Response> {
-  const presented = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+  const presented = readDeviceToken(request) ?? "";
   await env.DB.prepare("DELETE FROM device_tokens WHERE token_hash = ?")
     .bind(await sha256Hex(presented)).run();
   await refreshDashboards(env, ["device_tokens"]);

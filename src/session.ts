@@ -52,7 +52,10 @@ function cookie(value: string, maxAgeSeconds: number): string {
   return `${COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeSeconds}`;
 }
 
-function readCookie(request: Request): string | undefined {
+export const readDeviceToken = (request: Request): string | undefined =>
+  request.headers.get("authorization")?.replace(/^Bearer /, "");
+
+export function readCookie(request: Request): string | undefined {
   const header = request.headers.get("cookie") ?? "";
   for (const part of header.split(";")) {
     const [name, ...rest] = part.trim().split("=");

@@ -214,7 +214,7 @@ export const dashboardPage = (version: string): Response => new Response(
  nav.tabs{display:flex;gap:.2rem;border-bottom:1px solid var(--line);margin-bottom:1.2rem}
  nav.tabs button{border:none;border-bottom:3px solid transparent;border-radius:0;font-size:.95rem;padding:.45rem .9rem;color:var(--muted)}
  nav.tabs button[aria-selected="true"]{border-bottom-color:currentColor;color:var(--fg);font-weight:600}
- .discord{margin:.5rem 0 .2rem 1.2rem} .discord input{font-size:.82rem;padding:.15rem .4rem;border-radius:.3rem;border:1px solid var(--line);background:var(--bg);color:inherit;min-width:16rem}
+ .discord,.slack{margin:.5rem 0 .2rem 1.2rem} .discord input,.slack input{font-size:.82rem;padding:.15rem .4rem;border-radius:.3rem;border:1px solid var(--line);background:var(--bg);color:inherit;min-width:16rem}
  .folder>details>summary{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap}
  #accounts{overflow-x:auto} .nowrap{white-space:nowrap}
 </style></head><body><main>
@@ -288,6 +288,9 @@ const tokenDrafts = new Map();
 let tokenFocus = null;
 /** What became of the last token sent for each machine, until its daemon reports: sent and being checked, or why not. */
 const tokenNotes = new Map();
+const slackDrafts = new Map();
+const slackNotes = new Map();
+let slackFocus = null;
 const inviteLink = (applicationId) => ${JSON.stringify(INVITE_LINK_TEMPLATE)}.replace(${JSON.stringify(APPLICATION_ID_PLACEHOLDER)}, encodeURIComponent(applicationId));
 
 function folderState(machine, folder) {
@@ -328,6 +331,7 @@ function renderMachines(shared) {
           machine.online ? "daemon running" : "offline · last seen " + ago(machine.lastSeen)),
         machine.online ? daemonVersion(machine.daemonVersion) : null),
       discordBotRow(machine),
+      slackBotRow(machine),
       ...(machine.folders.length === 0 ? [el("p", { class: "empty" }, "No skills folders reported yet.")] : []),
       ...machine.folders.map((folder) => {
         const [text, tone] = folderState(machine, folder);
@@ -568,6 +572,49 @@ function discordBotRow(machine) {
     note === undefined ? null : el("span", { class: note.tone + " small" }, note.text));
 }
 
+/** A draft belongs to the exact connection displayed when it was entered, even across redraws. */
+function slackBotRow(machine) {
+  const id = machine.machine;
+  const { slackBot: bot, slackConnection } = machine;
+  const disabled = !machine.online || !bot || !slackConnection;
+  const note = slackNotes.get(id);
+  const status = !machine.online ? "set while online" : disabled ? "setup unavailable"
+    : bot.state === "none" ? "none set" : bot.state === "invalid" ? bot.reason : bot.name + " · " + bot.teamId;
+  const draft = slackDrafts.get(slackConnection) ?? { botToken: "", userToken: "" };
+  const field = (name, label) => {
+    const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono",
+      placeholder: label, "aria-label": "Slack " + label + " for " + machine.name });
+    input.value = draft[name];
+    input.disabled = disabled;
+    input.oninput = () => { draft[name] = input.value; slackDrafts.set(slackConnection, draft); };
+    input.onfocus = () => { slackFocus = { slackConnection, name }; };
+    input.onblur = () => { if (slackFocus?.slackConnection === slackConnection && slackFocus?.name === name) slackFocus = null; };
+    if (slackFocus?.slackConnection === slackConnection && slackFocus?.name === name) setTimeout(() => input.focus());
+    input.onkeydown = (event) => { if (event.key === "Enter") send(); };
+    return input;
+  };
+  const botField = field("botToken", "bot token (xoxb-)");
+  const userField = field("userToken", "user token (xoxp-)");
+  const send = () => {
+    if (disabled || socket?.readyState !== WebSocket.OPEN) return;
+    const botToken = botField.value.trim(), userToken = userField.value.trim();
+    if (!botToken || !userToken) { slackNotes.set(id, { tone: "warn", text: "Enter both Slack tokens." }); render(); return; }
+    socket.send(JSON.stringify({ type: "setSlackTokens", machine: id, slackConnection, botToken, userToken }));
+    draft.botToken = draft.userToken = botField.value = userField.value = "";
+    slackDrafts.delete(slackConnection);
+    slackFocus = null;
+    const sent = { tone: "muted", text: "Checking both tokens with Slack…" };
+    slackNotes.set(id, sent);
+    setTimeout(() => { if (slackNotes.get(id) === sent) { slackNotes.delete(id); render(); } }, 15000);
+    render();
+  };
+  const button = el("button", { class: "rename", onclick: send }, "Set");
+  button.disabled = disabled;
+  return el("div", { class: "row slack" }, el("span", { class: "small" }, "Slack bot"),
+    el("span", { class: (bot?.state === "invalid" ? "warn" : "muted") + " small" }, status),
+    botField, userField, button, note ? el("span", { class: note.tone + " small" }, note.text) : null);
+}
+
 /** The machine's display name with a Rename button, or the input while it is being renamed. */
 function machineName(machine) {
   if (editing !== machine.machine) {
@@ -640,17 +687,33 @@ function connect() {
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if (message.type === "refinement") { refinements.set(message.machine, message); refinementChanged(); return; }
+    if (message.type === "slackTokensNotDelivered") { slackNotes.set(message.machine, { tone: "warn", text: message.reason }); render(); return; }
     if (message.type === "discordBotTokenNotDelivered") { tokenNotes.set(message.machine, { tone: "warn", text: message.reason }); render(); return; }
     if (message.type !== "snapshot") return;
     if (message.version !== VERSION && reloadAllowed()) { location.reload(); return; }
+    const connections = new Set(message.machines.map((m) => m.slackConnection));
+    for (const key of slackDrafts.keys()) if (!connections.has(key)) slackDrafts.delete(key);
+    if (slackFocus && !connections.has(slackFocus.slackConnection)) slackFocus = null;
     // A report from a daemon answers the token sent to it.
     for (const machine of message.machines) {
-      const before = snapshot?.machines.find((m) => m.machine === machine.machine)?.discordBot;
+      const previous = snapshot?.machines.find((m) => m.machine === machine.machine);
+      if (previous?.slackConnection !== machine.slackConnection ||
+          (slackNotes.get(machine.machine)?.tone === "muted" && JSON.stringify(previous?.slackBot) !== JSON.stringify(machine.slackBot))) {
+        slackNotes.delete(machine.machine);
+      }
+      const before = previous?.discordBot;
       if (tokenNotes.get(machine.machine)?.tone === "muted" && JSON.stringify(before) !== JSON.stringify(machine.discordBot)) tokenNotes.delete(machine.machine);
     }
     snapshot = message; render(); refinementChanged();
   };
   socket.onclose = () => {
+    slackDrafts.clear();
+    slackNotes.clear();
+    slackFocus = null;
+    if (snapshot) {
+      for (const machine of snapshot.machines) delete machine.slackConnection;
+      render();
+    }
     const live = document.getElementById("live"); live.textContent = "reconnecting…"; live.classList.remove("on");
     setTimeout(connect, retry); retry = Math.min(retry * 2, 30000);
   };

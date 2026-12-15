@@ -1,11 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   DAEMON_VERSION_HEADER, isDiscordBotToken, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type DiscordBot, type DiscordBotTokenNotDelivered, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon, type ListSkillsResponse,
-  type MachineRefinement, type MachineView, type Refinement, type SkillView, type Snapshot, type SyncedSkill,
+  type MachineRefinement, type MachineView, type Refinement, type SkillView, type SlackBot, type SlackTokensNotDelivered, type Snapshot, type SyncedSkill,
 } from "@jive-sh/skill-sync";
 import type { Env } from "./env";
 import { prefsFor } from "./prefs";
+import { readCookie, readDeviceToken } from "./session";
+import { forwardSlackTokens, slackBotFrom, slackTarget } from "./slack";
 import { accountsFrom, groupAccounts, sessionKey } from "./usage";
+import { sha256Hex } from "./util";
 
 /**
  * The one place every live connection meets: each machine's daemon and each open dashboard.
@@ -26,10 +29,13 @@ import { accountsFrom, groupAccounts, sessionKey } from "./usage";
 type DaemonAttachment = {
   readonly kind: "daemon";
   readonly machine: string;
+  readonly deviceHash: string;
+  readonly connection: string;
   readonly version?: string;
   readonly discordBot?: DiscordBot;
+  readonly slackBot?: SlackBot;
 };
-type Attachment = DaemonAttachment | { readonly kind: "dashboard" };
+export type Attachment = DaemonAttachment | { readonly kind: "dashboard"; readonly sessionHash: string };
 
 /** Where npm says which version is `latest`: the same dist-tag every daemon's auto-upgrade installs. */
 const DIST_TAGS_URL = "https://registry.npmjs.org/-/package/@jive-sh/skill-sync/dist-tags";
@@ -161,8 +167,12 @@ export class Hub extends DurableObject<Env> {
     const machine = request.headers.get("x-hub-machine");
     // Reported by the daemon itself and only ever displayed, so it is shortened rather than checked.
     const version = request.headers.get(DAEMON_VERSION_HEADER)?.slice(0, 64);
-    const attachment: Attachment | undefined = kind === "dashboard" ? { kind: "dashboard" }
-      : kind === "daemon" && machine ? { kind: "daemon", machine, ...(version ? { version } : {}) }
+    // A socket can outlive its sign-in. Keep only the lookup hash for the check at Slack delivery.
+    const token = kind === "dashboard" ? readCookie(request) : readDeviceToken(request);
+    if (!token) return new Response("bad connection", { status: 400 });
+    const hash = await sha256Hex(token);
+    const attachment: Attachment | undefined = kind === "dashboard" ? { kind: "dashboard", sessionHash: hash }
+      : kind === "daemon" && machine ? { kind: "daemon", machine, deviceHash: hash, connection: crypto.randomUUID(), ...(version ? { version } : {}) }
       : undefined;
     if (attachment === undefined) return new Response("bad connection", { status: 400 });
 
@@ -238,6 +248,13 @@ export class Hub extends DurableObject<Env> {
         for (const ws of this.ctx.getWebSockets("dashboard")) send(ws, reported);
         return;
       }
+      if (status.type === "slackBot") {
+        const bot = slackBotFrom(status.bot);
+        if (bot === undefined) return;
+        ws.serializeAttachment({ ...attachment, slackBot: bot } satisfies DaemonAttachment);
+        await this.broadcast();
+        return;
+      }
       if (status.type === "discordBot") {
         const bot = discordBotFrom(status.bot);
         if (bot === undefined) return;
@@ -273,6 +290,11 @@ export class Hub extends DurableObject<Env> {
     } else if (change.type === "setLimit") {
       // The daemon applies it and reports its limits again, which is what the dashboard then shows.
       this.toDaemons(change.machine, { type: "setLimit", workflow: change.workflow, limit: change.limit, value: change.value });
+      return;
+    } else if (change.type === "setSlackTokens") {
+      if (typeof change.machine !== "string" || !change.machine) return;
+      const reason = await forwardSlackTokens({ change, dashboard: ws, ctx: this.ctx, db: this.env.DB });
+      if (reason) send(ws, { type: "slackTokensNotDelivered", machine: change.machine, reason } satisfies SlackTokensNotDelivered);
       return;
     } else if (change.type === "setDiscordBotToken") {
       // Passed straight to the machine's daemon and kept nowhere: not in D1, this object's storage or a log.
@@ -460,7 +482,9 @@ export class Hub extends DurableObject<Env> {
       this.ctx.getWebSockets("daemon")
         .filter((ws) => ws !== closing && ws.readyState === WebSocket.OPEN)
         .map((ws) => ws.deserializeAttachment() as DaemonAttachment)
-        .map((attachment) => [attachment.machine, attachment] as const),
+        .map((attachment) => [attachment.machine, {
+          ...attachment, ...slackTarget({ ctx: this.ctx, machine: attachment.machine, closing }),
+        }] as const),
     );
     const { device_tokens: tokens, folders, skills, files, machines: renamed, synced_skills: list, account_readings: readings, session_first_reports: sessionFirstReports } = await this.tableRows(SNAPSHOT_TABLES);
     // Checked again on the way out: a row from a daemon before 0.7.0 holds counts rather than sessions, and is left out.
@@ -486,6 +510,8 @@ export class Hub extends DurableObject<Env> {
       online: online.has(machine),
       daemonVersion: online.get(machine)?.version ?? null,
       discordBot: online.get(machine)?.discordBot ?? null,
+      slackBot: online.get(machine)?.slackBot ?? null,
+      slackConnection: online.get(machine)?.slackConnection,
       lastSeen: lastSeen.get(machine) ?? null,
       folders: folderRows.filter((row) => row.machine === machine).map((row) => ({
         path: row.path,
