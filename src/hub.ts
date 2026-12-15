@@ -87,6 +87,8 @@ export class Hub extends DurableObject<Env> {
    */
   private cached: Partial<TableRows> = {};
   private readonly generations = new Map<SnapshotTable, number>();
+  /** Words in each SKILL.md content `list` has counted, by its hash: content never changes under a hash, so a count never goes stale. */
+  private readonly wordCounts = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -115,26 +117,39 @@ export class Hub extends DurableObject<Env> {
     return new Response("not found", { status: 404 });
   }
 
-  /** The synced list with each skill's live file count and latest edit, for `skill-sync list`, from the snapshot's tables. */
+  /** The synced list with each skill's live file count, SKILL.md word count and latest edit, for `skill-sync list`, from the snapshot's tables. */
   private async listSkills(): Promise<ListSkillsResponse> {
     const { synced_skills: list, files, machines } = await this.tableRows(["synced_skills", "files", "machines"]);
     const names = new Map((machines as { machine: string; name: string }[]).map((row) => [row.machine, row.name]));
-    const bySkill = new Map<string, { edited_at: number; updated_by: string }[]>();
-    for (const row of files as { path: string; updated_by: string; edited_at: number }[]) {
+    const bySkill = new Map<string, { path: string; hash: string; edited_at: number; updated_by: string }[]>();
+    for (const row of files as { path: string; hash: string; updated_by: string; edited_at: number }[]) {
       bySkill.set(skillOf(row.path), [...(bySkill.get(skillOf(row.path)) ?? []), row]);
     }
     return {
-      skills: (list as { skill: string }[]).map(({ skill }) => {
+      skills: await Promise.all((list as { skill: string }[]).map(async ({ skill }) => {
         const rows = bySkill.get(skill) ?? [];
         const latest = rows.reduce<(typeof rows)[number] | undefined>((a, b) => (a === undefined || b.edited_at > a.edited_at ? b : a), undefined);
+        const skillFile = rows.find((row) => row.path === `${skill}/SKILL.md`);
         return {
           name: skill,
           files: rows.length,
+          words: skillFile === undefined ? null : await this.wordsIn(skillFile.hash),
           editedAt: latest?.edited_at ?? null,
           editedBy: latest === undefined ? null : names.get(latest.updated_by) ?? latest.updated_by,
         };
-      }),
+      })),
     };
+  }
+
+  /** Whitespace-separated words in the content held under `hash`, read from R2 the first time and remembered after; null if R2 has no such content. */
+  private async wordsIn(hash: string): Promise<number | null> {
+    const known = this.wordCounts.get(hash);
+    if (known !== undefined) return known;
+    const object = await this.env.CONTENT.get(hash);
+    if (object === null) return null;
+    const words = (await object.text()).split(/\s+/).filter((word) => word !== "").length;
+    this.wordCounts.set(hash, words);
+    return words;
   }
 
   private async accept(request: Request): Promise<Response> {

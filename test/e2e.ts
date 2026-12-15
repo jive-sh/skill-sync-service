@@ -171,7 +171,8 @@ await tick("baz", true);
 const listed = (await (await fetch(`${E}/skills`, { headers: headers("A") })).json()).skills;
 check("GET /skills lists exactly the ticked skills", JSON.stringify(listed.map((s: any) => s.name)) === '["bar","baz"]', listed);
 check("a listed skill reports its files and latest edit", listed[0].files === 1 && listed[0].editedAt === t0 + 60_000 && listed[0].editedBy === "A", listed[0]);
-check("a skill ticked before any push has no files yet", listed[1].files === 0 && listed[1].editedAt === null, listed[1]);
+check("a listed skill reports the words in its SKILL.md as the server holds it", listed[0].words === 2, listed[0]);
+check("a skill ticked before any push has no files yet", listed[1].files === 0 && listed[1].editedAt === null && listed[1].words === null, listed[1]);
 check("GET /skills needs a token", (await fetch(`${E}/skills`)).status === 401);
 
 // A daemon from before this change cannot write with its old rules.
