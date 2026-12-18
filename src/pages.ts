@@ -545,7 +545,12 @@ function discordBotRow(machine) {
     : bot === null ? [el("span", { class: "muted small" }, "its daemon is older than 0.25.0 and takes none; it updates itself")]
     : bot.state === "none" ? [el("span", { class: "muted small" }, "none set")]
     : bot.state === "invalid" ? [el("span", { class: "warn small" }, "Discord refuses it: " + bot.reason)]
-    : [el("span", { class: "ok small" }, bot.name), el("a", { class: "small", href: inviteLink(bot.applicationId), target: "_blank", rel: "noopener" }, "Add " + bot.name + " to a server")];
+    : [
+        el("span", { class: "ok small" }, bot.name),
+        el("a", { class: "small", href: inviteLink(bot.applicationId), target: "_blank", rel: "noopener" }, "Add " + bot.name + " to a server"),
+        details("discord-permissions:" + machine.machine, [el("span", { class: "small" }, "Why Manage Threads?")],
+          el("p", { class: "small" }, "The bot needs Manage Threads to delete settled threads. This also lets it see private threads. If the bot is already installed, grant this permission only in the channels where it should delete settled threads.")),
+      ];
   const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "paste the bot's token", "aria-label": "Discord bot token for " + machine.name });
   input.value = tokenDrafts.get(machine.machine) ?? "";
   input.disabled = !machine.online || bot === null;
