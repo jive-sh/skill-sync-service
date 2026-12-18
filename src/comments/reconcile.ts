@@ -3,6 +3,9 @@ import { creation, type Publish, type Route } from "./events";
 
 const id = Schema.NonEmptyString;
 const Discord = Schema.Array(Schema.Struct({ id, channel_id: id, timestamp: id, author: Schema.Struct({ bot: Schema.optionalKey(Schema.Boolean) }) }));
+const ActiveThreads = Schema.Struct({ threads: Schema.Array(Schema.Struct({
+  id, guild_id: id, parent_id: Schema.NullOr(id), owner_id: Schema.optionalKey(id), last_message_id: Schema.optionalKey(Schema.NullOr(id)),
+})) });
 const Slack = Schema.Struct({ ok: Schema.Literal(true), messages: Schema.Array(Schema.Struct({
   ts: id, latest_reply: Schema.optionalKey(id), bot_id: Schema.optionalKey(id),
 })) });
@@ -11,24 +14,38 @@ const Confluence = Schema.Struct({ results: Schema.Array(Schema.Struct({ id, cre
 
 /** The server checks recent changes even with a healthy socket. Deep pagination, reactions without notifications
  * and the watch's access boundaries remain the responsibility of the daemon's independent full poll. */
-export async function reconcile(r: Exclude<Route, { platform: "google-doc" }>, publish: Publish, since: number) {
+export async function reconcile(r: Exclude<Route, { platform: "google-doc" }>, publish: Publish, since: number, request: typeof fetch = fetch) {
   const get = async (url: string, authorization: string) => {
-    const response = await fetch(url, { redirect: "error", headers: { authorization, "user-agent": "skill-sync" }, signal: AbortSignal.timeout(8000) });
+    const response = await request(url, { redirect: "error", headers: { authorization, "user-agent": "skill-sync" }, signal: AbortSignal.timeout(8000) });
     if (!response.ok) throw new Error("Comment check unavailable");
     return response.json();
   };
   const report = (conversation: string, post: string, time?: string) =>
     publish(r, { kind: "comment", conversation, post, fallback: true, ...creation(time) }, "comment/" + post);
   if (r.platform === "discord") {
-    const messages = Schema.decodeUnknownSync(Discord)(await get("https://discord.com/api/v10/channels/" + encodeURIComponent(r.resource) + "/messages?limit=100", "Bot " + r.botToken));
-    for (const m of [...messages].reverse()) {
-      if (!m.author.bot && m.channel_id === r.resource && Date.parse(m.timestamp) >= since) await report(m.channel_id, m.id, m.timestamp);
+    const api = "https://discord.com/api/v10/";
+    const auth = "Bot " + r.botToken;
+    const changed = async (channel: string) => {
+      const messages = Schema.decodeUnknownSync(Discord)(await get(api + "channels/" + encodeURIComponent(channel) + "/messages?limit=100", auth));
+      for (const m of [...messages].reverse()) {
+        if (!m.author.bot && m.channel_id === channel && Date.parse(m.timestamp) >= since) await report(channel, m.id, m.timestamp);
+      }
+    };
+    await changed(r.resource);
+    const active = Schema.decodeUnknownSync(ActiveThreads)(await get(api + "guilds/" + encodeURIComponent(r.tenant) + "/threads/active", auth));
+    for (const t of active.threads) {
+      if (t.guild_id !== r.tenant || t.parent_id !== r.resource || t.owner_id !== r.botId) continue;
+      // The snowflake only decides which thread to check. Measure Read from the message's own timestamp.
+      if (t.last_message_id && /^\d{1,20}$/.test(t.last_message_id) && Number(BigInt(t.last_message_id) >> 22n) + 1420070400000 < since) continue;
+      await changed(t.id);
     }
   } else if (r.platform === "slack") {
     const history = Schema.decodeUnknownSync(Slack)(await get("https://slack.com/api/conversations.history?limit=100&channel=" + encodeURIComponent(r.resource), "Bearer " + r.botToken));
     for (const m of [...history.messages].reverse()) {
-      if (!m.bot_id && Number(m.ts) * 1000 >= since) await report(m.ts, m.ts);
-      if (m.latest_reply && Number(m.latest_reply) * 1000 >= since) await report(m.ts, m.latest_reply);
+      for (const post of [m.bot_id ? undefined : m.ts, m.latest_reply]) {
+        if (!post || !/^\d+\.\d+$/.test(post) || !Number.isFinite(Number(post)) || Number(post) * 1000 < since) continue;
+        await publish(r, { kind: "comment", conversation: m.ts, post, createdAt: Number(post), fallback: true }, "comment/" + post);
+      }
     }
   } else if (r.platform === "github") {
     for (const kind of ["issues", "pulls"]) {

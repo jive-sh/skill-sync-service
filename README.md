@@ -22,3 +22,43 @@ The daemon replaces both tokens in a private file and reports the bot name and w
 The user token reads threads. Only the bot posts replies and reactions.
 
 See [Comment watch](https://github.com/jive-sh/skill-sync#comment-watch) for the Slack app scopes and channel commands.
+
+## Receive comment notifications
+
+The hub sends a post identifier to one signed-in computer. The daemon checks its local watch and reads the post
+using its own account. Without a matching route, the daemon continues checking every 30 seconds.
+
+Configure the Worker secret `COMMENT_SOURCES` as a JSON array. Each entry has a unique `id` of letters, digits,
+underscores or hyphens, an `organization`, a `machine` name and its existing `deviceHash` from
+`device_tokens.token_hash`. Use the registered machine ID, which can differ from its display name.
+A change of sign-in requires a new hash. Use organization credentials provisioned for the server. Keep the
+daemon's tokens on its computer. Never put the array in source control, a dashboard message or a log.
+
+Use strings for all fields. Each combination of platform, tenant and resource must have one destination.
+
+| `platform` | `tenant` | `resource` | Additional fields |
+| --- | --- | --- | --- |
+| `discord` | Guild ID | Parent channel ID | `botId`, `botToken` |
+| `slack` | Workspace ID | Channel ID | `appId`, signing `secret`, `botToken` |
+| `github` | Numeric repository ID | `owner/repository` | Webhook `secret`, read `token` |
+| `google-doc` | Organization's Drive account ID | File ID | OAuth `clientId`, `clientSecret`, `refreshToken` with file and comment read access |
+| `confluence` | HTTPS site origin without trailing slash | Page ID | Connect installation `issuer`, shared `secret`, REST `authorization` header value |
+
+For webhook deliveries use `https://skill-sync.jive.sh/comments/<id>`. Reconnect the designated daemon after
+provisioning to start the hub's recurring checks.
+
+- [Discord Gateway](https://docs.discord.com/developers/events/gateway) uses the same bot identity as the local watch.
+  Enable Message Content and grant access to the watched channels. The hub opens one connection per organization bot.
+- [Slack Events API](https://docs.slack.dev/apis/events-api/) uses one callback per app. Choose one of its route IDs.
+  Subscribe to channel and private group messages and to `reaction_added` and `reaction_removed`. Grant the bot
+  history access. The signed app, workspace and channel select the destination.
+- [GitHub webhooks](https://docs.github.com/en/webhooks/webhook-events-and-payloads) use JSON and the events
+  `issue_comment`, `pull_request_review_comment` and `pull_request_review`. Grant read access to issues and pull requests.
+- [Google Drive](https://developers.google.com/workspace/drive/api/guides/push) requires an authorized HTTPS callback
+  domain. The hub registers and renews file watches and lists changed comments and replies before sending their IDs.
+- [Confluence Cloud](https://developer.atlassian.com/cloud/confluence/modules/webhook/) requires an existing Connect
+  installation with signed `comment_created` webhooks and permission to read the watched page and comments.
+
+The hub checks for recent changes every 30 seconds, including while connected. Discord and Slack deliver reaction
+notifications. The daemon still checks reactions and older conversations on its regular schedule. Google Docs
+uses replies for approvals. Only a currently authorized, unambiguous connection can acknowledge a pending event.

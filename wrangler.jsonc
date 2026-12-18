@@ -16,7 +16,7 @@
     { "binding": "DB", "database_name": "jive-skill-sync-db", "database_id": "dfdfeddf-7624-4bb9-84f5-4044c2518736" }
   ],
   // The hub every daemon and dashboard connects to. SQLite-backed because that is the only kind the Workers
-  // free plan offers; the hub keeps nothing in it, but the class must be declared one way or the other.
+  // free plan offers; the hub stores pending comment notifications and provider checkpoints here.
   "durable_objects": {
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
   },

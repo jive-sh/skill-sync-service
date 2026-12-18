@@ -88,7 +88,7 @@ export async function webhook(input: {
     if ("item" in e) {
       await publish(target, { kind: "reaction", conversation: e.item.ts, post: e.item.ts, fallback: false }, payload.event_id);
     } else if (!e.bot_id && (!e.subtype || ["file_share", "me_message", "thread_broadcast"].includes(e.subtype))) {
-      await publish(target, { kind: "comment", conversation: e.thread_ts ?? e.ts, post: e.ts, createdAt: Number(e.ts), fallback: false }, payload.event_id);
+      await publish(target, { kind: "comment", conversation: e.thread_ts ?? e.ts, post: e.ts, createdAt: Number(e.ts), fallback: false }, "comment/" + e.ts);
     }
     return accepted();
   }

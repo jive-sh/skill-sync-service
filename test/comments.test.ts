@@ -5,6 +5,7 @@ import { DriveComments } from "../src/comments/drive";
 import { DiscordGateway } from "../src/comments/gateway";
 import { CommentDelivery, recipient } from "../src/comments/delivery";
 import { routes, scope } from "../src/comments/events";
+import { reconcile } from "../src/comments/reconcile";
 import { webhook } from "../src/comments/webhooks";
 import { sha256Hex } from "../src/util";
 
@@ -63,6 +64,25 @@ test("Drive verifies each channel before reading all changed comment pages and c
   expect(await drive.notify(r, headers)).toBe(true);
   expect(pages).toBe(4);
   expect(JSON.stringify([...data.values()])).not.toContain(channel!.token);
+});
+
+test("the 30-second Discord check finds missed replies only in the organization's own changed threads", async () => {
+  const r = { ...route, platform: "discord", tenant: "123", botId: "77", resource: "12" } as const;
+  const now = Date.now();
+  const thread = { id: "34", guild_id: "123", owner_id: "77", parent_id: "12", last_message_id: String(BigInt(now - 1420070400000) << 22n) };
+  const urls: string[] = [];
+  const fake = async (url: string) => {
+    const path = new URL(url).pathname;
+    urls.push(path);
+    if (path.endsWith("/threads/active")) return Response.json({ threads: [thread, { ...thread, id: "56", parent_id: "99" },
+      { ...thread, id: "67", owner_id: "99" }, { ...thread, id: "78", last_message_id: "1" }, { ...thread, id: "89", guild_id: "999" }] });
+    const message = { id: "55", timestamp: new Date(now).toISOString(), channel_id: "34", author: {} };
+    return Response.json([message, { ...message, author: { bot: true } }]);
+  };
+  const sent: unknown[] = [];
+  await reconcile(r, async (_, event) => { sent.push(event); }, now - 30000, fake as never);
+  expect(urls).toEqual(["/api/v10/channels/12/messages", "/api/v10/guilds/123/threads/active", "/api/v10/channels/34/messages"]);
+  expect(sent).toEqual([{ kind: "comment", conversation: "34", post: "55", createdAt: now / 1000, fallback: true }]);
 });
 
 test("Discord resumes at the persisted sequence, skips other guilds and forwards reactions without a made-up time", async () => {
