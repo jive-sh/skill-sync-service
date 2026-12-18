@@ -174,7 +174,7 @@ test("Discord resumes at the persisted sequence, skips other guilds and forwards
   await gateway(first).connect();
   const hello = { op: 10, d: { heartbeat_interval: 41000 } };
   first.frame(hello);
-  expect(frames[0]?.op).toBe(2);
+  expect(frames[0]).toMatchObject({ op: 2, d: { intents: 1 | 512 | 1024 } });
   first.frame({ op: 0, t: "READY", s: 1, d: { session_id: "session", resume_gateway_url: "wss://gateway-us-east1-b.discord.gg", user: { id: "77" } } });
   const reaction = { guild_id: "123", channel_id: "12", message_id: "34", user_id: "56" };
   first.frame({ op: 0, t: "MESSAGE_REACTION_ADD", s: 2, d: { ...reaction, guild_id: "999" } });

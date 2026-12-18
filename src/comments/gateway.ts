@@ -28,7 +28,9 @@ export class DiscordGateway {
   async connect() {
     if (this.socket || this.retry > Date.now()) return;
     const bot = this.routes[0]!;
-    const key = "gateway:" + JSON.stringify([bot.organization, bot.botId]);
+    // The session receives only message and reaction metadata. Changing intents requires a fresh IDENTIFY.
+    const intents = 1 | 512 | 1024;
+    const key = "gateway:" + JSON.stringify([bot.organization, bot.botId, intents]);
     let resume = await this.storage.get<Resume>(key);
     if (this.socket) return;
     const ws = this.open((resume?.url ?? "wss://gateway.discord.gg") + "/?v=10&encoding=json");
@@ -64,7 +66,7 @@ export class DiscordGateway {
         clearTimeout(timer);
         timer = setTimeout(beat, Math.random() * interval);
         if (resume) send(6, { token: bot.botToken, session_id: resume.session, seq: resume.sequence });
-        else send(2, { token: bot.botToken, intents: 1 | 512 | 1024 | 32768, properties: { os: "linux", browser: "skill-sync", device: "skill-sync" } });
+        else send(2, { token: bot.botToken, intents, properties: { os: "linux", browser: "skill-sync", device: "skill-sync" } });
         return;
       }
       pending = pending.then(async () => {

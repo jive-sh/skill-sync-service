@@ -54,7 +54,9 @@ For webhook deliveries use `https://skill-sync.jive.sh/comments/<id>`. Reconnect
 provisioning to start the hub's recurring checks.
 
 - [Discord Gateway](https://docs.discord.com/developers/events/gateway) uses the same bot identity as the local watch.
-  Enable Message Content and grant access to the watched channels. The hub opens one connection per organization bot.
+  Grant access to the watched channels. The hub requests the guild, guild message and guild reaction intents
+  on one connection per organization bot. It does not request Message Content. The daemon reads the message
+  directly and still needs access to its text to recognize a written tag without a Discord mention.
 - [Slack Events API](https://docs.slack.dev/apis/events-api/) uses one callback per app. Choose one of its route IDs.
   Subscribe to channel and private group messages and to `reaction_added` and `reaction_removed`. Grant the bot
   history access. The signed app, workspace and channel select the destination.
