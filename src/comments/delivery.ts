@@ -56,7 +56,7 @@ export class CommentDelivery {
     const r = this.routes.find(route => new URL(request.url).pathname === "/comments/" + route.id);
     if (!r) return new Response(null, { status: 404 });
     try {
-      return await webhook({ request, route: r, publish: this.publish, now: Date.now() / 1000,
+      return await webhook({ request, route: r, routes: this.routes, publish: this.publish, now: Date.now() / 1000,
         drive: (route, headers) => this.drive.notify(route, headers) });
     } catch {
       return new Response(null, { status: 400 });

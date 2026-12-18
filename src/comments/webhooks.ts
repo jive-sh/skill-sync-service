@@ -4,7 +4,7 @@ import { creation, type Provider, type Publish, type Route } from "./events";
 
 const bytes = new TextEncoder();
 const from64 = (value: string) => Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
-const decode = (value: string) => new TextDecoder("utf-8", { fatal: true }).decode(from64(value));
+const decode = (value: string) => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(from64(value));
 
 async function verified(secret: string, signature: Uint8Array, payload: string) {
   const key = await crypto.subtle.importKey("raw", bytes.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
@@ -52,7 +52,7 @@ const accepted = () => new Response(null, { status: 204 });
 
 /** Only a verified delivery for the configured installation may wake its owner. A notice never carries instructions. */
 export async function webhook(input: {
-  request: Request; route: Route; publish: Publish; drive: (r: Provider<"google-doc">, headers: Headers) => Promise<boolean>; now: number;
+  request: Request; route: Route; routes?: readonly Route[]; publish: Publish; drive: (r: Provider<"google-doc">, headers: Headers) => Promise<boolean>; now: number;
 }): Promise<Response> {
   const { request, route, now, publish } = input;
   const url = new URL(request.url);
@@ -79,13 +79,16 @@ export async function webhook(input: {
   if (route.platform === "slack") {
     const payload = Schema.decodeUnknownSync(Slack)(raw);
     if (payload.type === "url_verification") return Response.json({ challenge: payload.challenge });
-    if (payload.team_id !== route.tenant || payload.api_app_id !== route.appId) return denied();
+    if (payload.api_app_id !== route.appId) return denied();
     const e = payload.event;
+    const channel = "item" in e ? e.item.channel : e.channel;
+    const target = (input.routes ?? [route]).find(r => r.platform === "slack" && r.appId === route.appId &&
+      r.secret === route.secret && r.tenant === payload.team_id && r.resource === channel);
+    if (!target) return denied();
     if ("item" in e) {
-      if (e.item.channel !== route.resource) return accepted();
-      await publish(route, { kind: "reaction", conversation: e.item.ts, post: e.item.ts, fallback: false }, payload.event_id);
-    } else if (e.channel === route.resource && !e.bot_id && (!e.subtype || ["file_share", "me_message", "thread_broadcast"].includes(e.subtype))) {
-      await publish(route, { kind: "comment", conversation: e.thread_ts ?? e.ts, post: e.ts, createdAt: Number(e.ts), fallback: false }, payload.event_id);
+      await publish(target, { kind: "reaction", conversation: e.item.ts, post: e.item.ts, fallback: false }, payload.event_id);
+    } else if (!e.bot_id && (!e.subtype || ["file_share", "me_message", "thread_broadcast"].includes(e.subtype))) {
+      await publish(target, { kind: "comment", conversation: e.thread_ts ?? e.ts, post: e.ts, createdAt: Number(e.ts), fallback: false }, payload.event_id);
     }
     return accepted();
   }

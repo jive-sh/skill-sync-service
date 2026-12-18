@@ -105,7 +105,7 @@ export class DiscordGateway {
     }
     if (!["MESSAGE_CREATE", "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE"].includes(type)) return;
     const event = type === "MESSAGE_CREATE" ? Schema.decodeUnknownOption(Message)(data) : Schema.decodeUnknownOption(Reaction)(data);
-    if (Option.isNone(event)) return;
+    if (event._tag === "None") return;
     const e = event.value;
     const routes = this.routes.filter(r => r.tenant === e.guild_id);
     const bot = routes[0];
