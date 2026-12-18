@@ -197,6 +197,45 @@ test("Discord resumes at the persisted sequence, skips other guilds and forwards
   second.frame({ op: 7, d: null });
 });
 
+test.each([429, 503])("Discord retries a failed thread lookup (%d) before checkpointing that dispatch", async status => {
+  const { storage, data } = memory();
+  const r = { ...route, platform: "discord", tenant: "123", botId: "77", resource: "12" } as const;
+  const frames: Array<{ op: number; d: object }> = [];
+  const sent: unknown[] = [];
+  class Socket extends EventTarget {
+    readyState = 1;
+    send(text: string) { frames.push(JSON.parse(text)); }
+    close() { this.readyState = 3; }
+    frame(value: object) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) })); }
+  }
+  let attempts = 0;
+  const lookup = async () => ++attempts === 1 ? new Response(null, { status })
+    : Response.json({ id: "34", guild_id: "123", parent_id: "12", owner_id: "77" });
+  const session = async () => {
+    const ws = new Socket();
+    await new DiscordGateway([r], storage, async (_, event) => { sent.push(event); }, () => ws as never, lookup as never).connect();
+    ws.frame({ op: 10, d: { heartbeat_interval: 41000 } });
+    return ws;
+  };
+  const first = await session();
+  first.frame({ op: 0, t: "READY", s: 1, d: { session_id: "session", resume_gateway_url: "wss://gateway.discord.gg", user: { id: "77" } } });
+  const event = { op: 0, t: "MESSAGE_CREATE", s: 2, d: { guild_id: "123", channel_id: "34", id: "56",
+    timestamp: "2026-01-01T00:00:00Z", author: { id: "89" } } };
+  first.frame(event);
+  first.frame({ op: 0, t: "IGNORED", s: 3, d: {} });
+  await Bun.sleep(5);
+  expect(first.readyState).toBe(3);
+  expect([...data.values()][0]).toMatchObject({ sequence: 1 });
+  expect(sent).toEqual([]);
+  const second = await session();
+  expect(frames.at(-1)).toMatchObject({ op: 6, d: { seq: 1 } });
+  second.frame(event);
+  await Bun.sleep(5);
+  expect([...data.values()][0]).toMatchObject({ sequence: 2 });
+  expect(sent).toEqual([expect.objectContaining({ post: "56", conversation: "34" })]);
+  second.frame({ op: 7, d: null });
+});
+
 const device = { kind: "daemon", machine: route.machine, deviceHash: route.deviceHash, connection: "first" } as const;
 
 test("alternate names and tenant labels cannot give one resource a second recipient", () => {

@@ -23,7 +23,7 @@ export class DiscordGateway {
   private retry = 0;
   private readonly threads = new Map<string, typeof Channel.Type>();
   constructor(private readonly routes: readonly Discord[], private readonly storage: DurableObjectStorage, private readonly publish: Publish,
-    private readonly open: (url: string) => WebSocket = url => new WebSocket(url)) {}
+    private readonly open: (url: string) => WebSocket = url => new WebSocket(url), private readonly request: typeof fetch = fetch) {}
 
   async connect() {
     if (this.socket || this.retry > Date.now()) return;
@@ -140,13 +140,18 @@ export class DiscordGateway {
     if (!route) {
       let thread = this.threads.get(e.channel_id);
       if (!thread) {
-        const response = await fetch("https://discord.com/api/v10/channels/" + e.channel_id, {
+        const response = await this.request("https://discord.com/api/v10/channels/" + e.channel_id, {
           headers: { authorization: "Bot " + bot.botToken }, redirect: "error", signal: AbortSignal.timeout(5000),
         });
-        if (!response.ok) return;
-        const decoded = Schema.decodeUnknownOption(Channel)(await response.json());
-        if (Option.isNone(decoded)) return;
-        thread = decoded.value;
+        if (response.status === 403 || response.status === 404) return;
+        // A failed lookup is not proof that a channel is unwatched. Abort this stream before saving
+        // its sequence. RESUME then requests this dispatch again from the last durable checkpoint.
+        if (!response.ok) {
+          const delay = Number(response.headers.get("retry-after"));
+          if (response.status === 429 && Number.isFinite(delay) && delay > 0) this.retry = Date.now() + delay * 1000;
+          throw new Error("Discord channel lookup unavailable");
+        }
+        thread = Schema.decodeUnknownSync(Channel)(await response.json());
         this.threads.set(thread.id, thread);
       }
       if (thread.guild_id !== e.guild_id || thread.owner_id !== bot.botId || thread.id !== e.channel_id) return;

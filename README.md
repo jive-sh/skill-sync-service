@@ -7,9 +7,14 @@ This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive
 On **Skills & computers**, set the **Discord bot** token for an online computer. Once the daemon verifies the bot,
 select **Add ‹bot name› to a server** and choose the server in Discord.
 
-The invite requests View Channel, Send Messages, Add Reactions, Read Message History, Create Public Threads
-and Send Messages in Threads. The bot can delete its own thread creation notice (Discord message type 18)
-without Manage Messages.
+The invite requests View Channel, Send Messages, Add Reactions, Read Message History, Create Public Threads,
+Send Messages in Threads and Manage Threads. The bot can delete its own thread creation notice (Discord message
+type 18) without Manage Messages.
+
+For an existing installation, grant the bot **Manage Threads** only in the parent channels where it should
+delete settled threads. [Discord also allows the bot to view private threads](https://docs.discord.com/developers/topics/threads#permissions)
+wherever it has this permission. The bot only deletes its own public threads after settlement. If Discord denies
+deletion, the bot leaves the thread archived and continues watching.
 
 ## Connect a Slack bot
 
