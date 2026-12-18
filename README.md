@@ -50,8 +50,9 @@ Slack workspace and channel pair, or Confluence site and page pair.
 | `google-doc` | Organization's Drive account ID | File ID | OAuth `clientId`, `clientSecret`, `refreshToken` with file and comment read access |
 | `confluence` | HTTPS site origin without trailing slash | Page ID | Connect installation `issuer`, shared `secret`, REST `authorization` header value |
 
-For webhook deliveries use `https://skill-sync.jive.sh/comments/<id>`. Reconnect the designated daemon after
-provisioning to start the hub's recurring checks.
+For webhook deliveries use `https://skill-sync.jive.sh/comments/<id>`. The hub returns HTTP 413 for bodies
+larger than 1 MiB. Scheduled checks still run if a notification exceeds this limit. Reconnect the designated
+daemon after provisioning to start the hub's recurring checks.
 
 - [Discord Gateway](https://docs.discord.com/developers/events/gateway) uses the same bot identity as the local watch.
   Grant access to the watched channels. The hub requests the guild, guild message and guild reaction intents

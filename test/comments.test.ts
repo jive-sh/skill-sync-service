@@ -6,7 +6,7 @@ import { DiscordGateway } from "../src/comments/gateway";
 import { CommentDelivery, recipient } from "../src/comments/delivery";
 import { routes, scope } from "../src/comments/events";
 import { reconcile } from "../src/comments/reconcile";
-import { webhook } from "../src/comments/webhooks";
+import { MAX_WEBHOOK_BYTES, webhook } from "../src/comments/webhooks";
 import { sha256Hex } from "../src/util";
 
 const route = { id: "room", organization: "org", machine: "machine", deviceHash: "a".repeat(64), platform: "slack",
@@ -313,6 +313,37 @@ test("an outbox survives a restart, refuses stale or foreign acknowledgements, a
     expect(scope(route)).not.toBe(scope({ ...route, organization: "other" }));
     expect(routes(JSON.stringify([route, { ...route, id: "other" }]))).toEqual([]);
   } finally { db.close(); }
+});
+
+test("webhooks cap declared and streamed bytes before checking signatures or fetching Drive comments", async () => {
+  const delivered: string[] = [];
+  const receive = (request: Request, service: Parameters<typeof webhook>[0]["route"] = route) => webhook({
+    route: service, request, now: 1000,
+    publish: async (_, event) => { delivered.push(event.post); },
+    drive: async () => { delivered.push("Drive"); return true; },
+  });
+  const declared = request(slack, "1000");
+  declared.headers.set("content-length", String(MAX_WEBHOOK_BYTES + 1));
+  expect((await receive(declared)).status).toBe(413);
+  expect(declared.bodyUsed).toBe(false);
+  const drive = { ...route, platform: "google-doc", clientId: "id", clientSecret: "secret", refreshToken: "refresh" } as const;
+  for (const service of [route, drive]) {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(MAX_WEBHOOK_BYTES).fill(32));
+        controller.enqueue(new Uint8Array([32]));
+        controller.close();
+      },
+    });
+    const req = new Request("https://example.test/comments/room", { method: "POST", body: stream });
+    req.headers.delete("content-length");
+    expect((await receive(req, service)).status).toBe(413);
+  }
+  expect(delivered).toEqual([]);
+  const padding = MAX_WEBHOOK_BYTES - new TextEncoder().encode(JSON.stringify(slack)).byteLength;
+  const exact = request({ ...slack, event: { ...slack.event, text: slack.event.text + " ".repeat(padding) } }, "1000");
+  expect((await receive(exact)).status).toBe(204);
+  expect(delivered).toEqual(["120.500"]);
 });
 
 test("Slack verifies the original bytes, freshness, team and application before routing reactions", async () => {

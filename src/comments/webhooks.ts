@@ -3,6 +3,30 @@ import { sha256Hex } from "../util";
 import { creation, type Provider, type Publish, type Route } from "./events";
 
 const bytes = new TextEncoder();
+export const MAX_WEBHOOK_BYTES = 1024 * 1024;
+
+/** Reject oversized declarations immediately. Count the actual bytes as they arrive, including chunked
+ * requests, before retaining each chunk or doing any signature verification or provider work. */
+async function boundedBody(request: Request): Promise<string | undefined> {
+  if (Number(request.headers.get("content-length")) > MAX_WEBHOOK_BYTES) return;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let size = 0;
+  let raw = "";
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return raw + decoder.decode();
+      size += chunk.value.byteLength;
+      if (size > MAX_WEBHOOK_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return;
+      }
+      raw += decoder.decode(chunk.value, { stream: true });
+    }
+  } finally { reader.releaseLock(); }
+}
 const from64 = (value: string) => Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
 const decode = (value: string) => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(from64(value));
 
@@ -57,10 +81,11 @@ export async function webhook(input: {
   const { request, route, now, publish } = input;
   const url = new URL(request.url);
   if (request.method !== "POST" || url.search || url.pathname !== "/comments/" + route.id) return denied();
-  const headers = request.headers;
-  if (route.platform === "google-doc") return await input.drive(route, headers) ? accepted() : denied();
   if (route.platform === "discord") return denied();
-  const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await request.arrayBuffer());
+  const headers = request.headers;
+  const raw = await boundedBody(request);
+  if (raw === undefined) return new Response(null, { status: 413 });
+  if (route.platform === "google-doc") return await input.drive(route, headers) ? accepted() : denied();
   if (route.platform === "confluence") {
     if (!await connectJwt(request, route, now)) return denied();
     const { comment } = Schema.decodeUnknownSync(Confluence)(raw);
