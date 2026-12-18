@@ -22,7 +22,7 @@ export function routes(config?: string): readonly Route[] {
   const entries = decoded.value;
   if (new Set(entries.map(r => r.id)).size !== entries.length) return [];
   return entries.filter(r => {
-    if (r.platform === "confluence" && !/^https:\/\/[a-z0-9-]+\.atlassian\.net$/.test(r.tenant)) return false;
+    if (r.platform === "confluence" && !/^https:\/\/[a-z0-9-]+\.(?:atlassian\.net|jira\.com)$/.test(r.tenant)) return false;
     if (r.platform === "github" && !/^[\w.-]+\/[\w.-]+$/.test(r.resource)) return false;
     // A resource can have only one recipient. A shared app secret never establishes workspace ownership.
     return entries.filter(other => other.platform === r.platform && other.tenant === r.tenant && other.resource === r.resource).length === 1;

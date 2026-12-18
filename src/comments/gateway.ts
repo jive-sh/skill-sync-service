@@ -19,7 +19,8 @@ export class DiscordGateway {
   private socket?: WebSocket;
   private retry = 0;
   private readonly threads = new Map<string, typeof Channel.Type>();
-  constructor(private readonly routes: readonly Discord[], private readonly storage: DurableObjectStorage, private readonly publish: Publish) {}
+  constructor(private readonly routes: readonly Discord[], private readonly storage: DurableObjectStorage, private readonly publish: Publish,
+    private readonly open: (url: string) => WebSocket = url => new WebSocket(url)) {}
 
   async connect() {
     if (this.socket || this.retry > Date.now()) return;
@@ -27,12 +28,13 @@ export class DiscordGateway {
     const key = "gateway:" + JSON.stringify([bot.organization, bot.botId]);
     let resume = await this.storage.get<Resume>(key);
     if (this.socket) return;
-    const ws = new WebSocket((resume?.url ?? "wss://gateway.discord.gg") + "/?v=10&encoding=json");
+    const ws = this.open((resume?.url ?? "wss://gateway.discord.gg") + "/?v=10&encoding=json");
     this.socket = ws;
     let ack = true;
     let timer: ReturnType<typeof setTimeout>;
     let interval = 0;
     let pending = Promise.resolve();
+    let failed = false;
     const send = (op: number, d: unknown) => ws.send(JSON.stringify({ op, d }));
     const close = () => {
       clearTimeout(timer);
@@ -68,7 +70,7 @@ export class DiscordGateway {
           close();
           return;
         }
-        if (op !== 0 || s == null || !t || ws.readyState !== 1) return;
+        if (failed || op !== 0 || s == null || !t || ws.readyState !== 1) return;
         if (t === "READY") {
           const ready = Schema.decodeUnknownSync(Ready)(d);
           const url = new URL(ready.resume_gateway_url);
@@ -82,7 +84,7 @@ export class DiscordGateway {
         await this.dispatch(t, d, resume.session + "/" + s);
         resume = { ...resume, sequence: s };
         await this.storage.put(key, resume);
-      }).catch(close);
+      }).catch(() => { failed = true; close(); });
     });
     ws.addEventListener("error", close);
     ws.addEventListener("close", e => {

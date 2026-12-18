@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { Database } from "bun:sqlite";
+import { DriveComments } from "../src/comments/drive";
+import { DiscordGateway } from "../src/comments/gateway";
 import { CommentDelivery, recipient } from "../src/comments/delivery";
 import { routes, scope } from "../src/comments/events";
 import { webhook } from "../src/comments/webhooks";
@@ -16,6 +18,85 @@ const request = (data = slack, stamp = String(Math.floor(Date.now() / 1000))) =>
   return new Request("https://example.test/comments/room", { method: "POST", body,
     headers: { "x-slack-request-timestamp": stamp, "x-slack-signature": "v0=" + hmac("v0:" + stamp + ":" + body) } });
 };
+const memory = () => {
+  const data = new Map<string, unknown>();
+  return { data, storage: {
+    get: async (key: string) => data.get(key),
+    put: async (key: string, value: unknown) => { data.set(key, value); },
+    delete: async (key: string) => data.delete(key),
+  } as never };
+};
+
+test("Drive verifies each channel before reading all changed comment pages and checkpoints only a complete read", async () => {
+  const { storage, data } = memory();
+  const r = { ...route, platform: "google-doc", clientId: "id", clientSecret: "secret", refreshToken: "refresh" } as const;
+  let channel: { id: string; token: string };
+  let pages = 0;
+  const received: string[] = [];
+  const time = new Date().toISOString();
+  const fake = async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    if (url.origin === "https://oauth2.googleapis.com") return Response.json({ access_token: "fixture", expires_in: 3600 });
+    expect(url.origin).toBe("https://www.googleapis.com");
+    if (url.pathname.endsWith("/watch")) {
+      channel = JSON.parse(String(init.body));
+      return Response.json({ id: channel.id, resourceId: "file", expiration: String(Date.now() + 86400000) });
+    }
+    pages++;
+    const post = { id: "root", createdTime: time, modifiedTime: time };
+    if (!url.searchParams.has("pageToken")) return Response.json({ comments: [post], nextPageToken: "next" });
+    if (pages === 2) return new Response(null, { status: 503 });
+    return Response.json({ comments: [{ ...post, id: "second", replies: [{ ...post, id: "reply" }] }] });
+  };
+  const drive = new DriveComments(storage, async (_, event) => { received.push(event.post); }, fake as never);
+  await drive.renew(r);
+  const headers = new Headers({ "x-goog-channel-id": channel!.id, "x-goog-channel-token": "wrong", "x-goog-resource-id": "file",
+    "x-goog-resource-state": "update", "x-goog-message-number": "8" });
+  expect(await drive.notify(r, headers)).toBe(false);
+  expect(pages).toBe(0);
+  headers.set("x-goog-channel-token", channel!.token);
+  await expect(drive.notify(r, headers)).rejects.toThrow();
+  expect(data.has("drive:" + scope(r))).toBe(false);
+  expect(await drive.notify(r, headers)).toBe(true);
+  expect(received).toEqual(["root", "root", "second", "reply"]);
+  expect(data.get("drive:" + scope(r))).toBe(Date.parse(time));
+  expect(await drive.notify(r, headers)).toBe(true);
+  expect(pages).toBe(4);
+  expect(JSON.stringify([...data.values()])).not.toContain(channel!.token);
+});
+
+test("Discord resumes at the persisted sequence, skips other guilds and forwards reactions without a made-up time", async () => {
+  const { storage, data } = memory();
+  const r = { ...route, platform: "discord", tenant: "123", botId: "77", resource: "12" } as const;
+  const frames: Array<{ op: number; d: object }> = [];
+  const notices: unknown[] = [];
+  class Socket extends EventTarget {
+    readyState = 1;
+    send(text: string) { frames.push(JSON.parse(text)); }
+    close() { this.readyState = 3; }
+    frame(value: object) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) })); }
+  }
+  const first = new Socket();
+  const gateway = (ws: Socket) => new DiscordGateway([r], storage, async (_, event) => { notices.push(event); }, () => ws as never);
+  await gateway(first).connect();
+  const hello = { op: 10, d: { heartbeat_interval: 41000 } };
+  first.frame(hello);
+  expect(frames[0]?.op).toBe(2);
+  first.frame({ op: 0, t: "READY", s: 1, d: { session_id: "session", resume_gateway_url: "wss://gateway-us-east1-b.discord.gg", user: { id: "77" } } });
+  const reaction = { guild_id: "123", channel_id: "12", message_id: "34", user_id: "56" };
+  first.frame({ op: 0, t: "MESSAGE_REACTION_ADD", s: 2, d: { ...reaction, guild_id: "999" } });
+  first.frame({ op: 0, t: "MESSAGE_REACTION_ADD", s: 3, d: reaction });
+  await Bun.sleep(1);
+  first.frame({ op: 7, d: null });
+  expect(notices).toEqual([{ kind: "reaction", conversation: "12", post: "34", fallback: false }]);
+  expect(JSON.stringify([...data.values()])).not.toContain(r.botToken);
+  const second = new Socket();
+  await gateway(second).connect();
+  second.frame(hello);
+  expect(frames.at(-1)).toMatchObject({ op: 6, d: { session_id: "session", seq: 3 } });
+  second.frame({ op: 7, d: null });
+});
+
 const device = { kind: "daemon", machine: route.machine, deviceHash: route.deviceHash, connection: "first" } as const;
 
 test("an outbox survives a restart, refuses stale or foreign acknowledgements, and redelivers only until confirmed", async () => {
