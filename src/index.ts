@@ -37,6 +37,9 @@ export default {
     const method = request.method;
 
     try {
+      if (method === "POST" && /^\/comments\/[\w-]+$/.test(path)) {
+        return hub(env).fetch(request);
+      }
       // Passkey routes authenticate themselves and must come before the bearer check.
       if (method === "GET" && path === "/register") return registerPage(await isClaimed(env));
       if (method === "POST" && path === "/register/options") return await registerOptions(request, env);

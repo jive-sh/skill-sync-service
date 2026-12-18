@@ -13,6 +13,7 @@
     "@types/bun": "1.3.14",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "effect": "4.0.5",
     "elkjs": "0.12.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
@@ -22,7 +23,7 @@
   "scripts": {
     "jive:cicd:get-config": "bun -e \"process.stdout.write(JSON.stringify(require('./package.json').jive))\"",
     "jive:cicd:build": "bun run build:client && wrangler deploy --dry-run --outdir dist",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p src/client/tsconfig.json && bun test ./test/discord-invite.test.ts ./test/slack.test.ts",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p src/client/tsconfig.json && bun test ./test/discord-invite.test.ts ./test/slack.test.ts ./test/comments.test.ts",
     "jive:cicd:deploy:plan": "echo '{\"deploy\":true,\"url\":\"https://skill-sync.jive.sh/\"}'",
     "jive:cicd:upload-artifacts": "true",
     "jive:cicd:deploy": "bun run build:client && bun run schema && wrangler deploy",

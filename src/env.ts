@@ -1,6 +1,8 @@
 import type { Hub } from "./hub";
 
 export interface Env {
+  /** Worker secret. Only operations can bind an organization source to a device. */
+  readonly COMMENT_SOURCES?: string;
   readonly DB: D1Database;
   readonly HUB: DurableObjectNamespace<Hub>;
   readonly CF_VERSION_METADATA: WorkerVersionMetadata;

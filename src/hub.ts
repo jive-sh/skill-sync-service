@@ -1,3 +1,4 @@
+import { CommentDelivery } from "./comments/delivery";
 import { DurableObject } from "cloudflare:workers";
 import {
   DAEMON_VERSION_HEADER, isDiscordBotToken, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type DiscordBot, type DiscordBotTokenNotDelivered, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon, type ListSkillsResponse,
@@ -100,13 +101,19 @@ export class Hub extends DurableObject<Env> {
   /** Words in each SKILL.md content `list` has counted, by its hash: content never changes under a hash, so a count never goes stale. */
   private readonly wordCounts = new Map<string, number>();
 
+  private readonly comments: CommentDelivery;
+
+  override async alarm() { await this.comments.alarm(); }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.comments = new CommentDelivery(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
+    if (path.startsWith("/comments/")) return this.comments.receive(request);
     if (path === "/changed") {
       this.toDaemons(undefined, { type: "changed" });
       return new Response(null, { status: 204 });
@@ -183,6 +190,7 @@ export class Hub extends DurableObject<Env> {
     if (attachment.kind === "daemon") {
       // Preferences may have changed while this machine was away; it gets them before anything else.
       send(server, { type: "prefs", folders: await prefsFor(this.env, attachment.machine) });
+      this.ctx.waitUntil(this.comments.start(attachment));
       // A machine that just signed in has its first token row now.
       await this.invalidate(["device_tokens"]);
       await this.broadcast();
@@ -225,6 +233,10 @@ export class Hub extends DurableObject<Env> {
     const message = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)) as unknown;
 
     if (attachment.kind === "daemon") {
+      if (message && typeof message === "object" && "type" in message && message.type === "commentAck" && "id" in message && typeof message.id === "string") {
+        await this.comments.acknowledge(attachment, message.id);
+        return;
+      }
       const status = message as DaemonMessage;
       if (status.type === "usage") {
         const usage = accountsFrom(status.accounts);
