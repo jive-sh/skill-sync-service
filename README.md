@@ -7,14 +7,22 @@ This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive
 On **Skills & computers**, set the **Discord bot** token for an online computer. Once the daemon verifies the bot,
 select **Add ‹bot name› to a server** and choose the server in Discord.
 
-The invite requests View Channel, Send Messages, Add Reactions, Read Message History, Create Public Threads,
-Send Messages in Threads and Manage Threads. The bot can delete its own thread creation notice (Discord message
-type 18) without Manage Messages.
+The invite requests View Channel, Send Messages, Add Reactions, Read Message History, Create Public Threads and
+Send Messages in Threads. It also requests two permissions for deleting settled conversations. The bot can read
+and reply without either management permission.
 
-For an existing installation, grant the bot **Manage Threads** only in the parent channels where it should
-delete settled threads. [Discord also allows the bot to view private threads](https://docs.discord.com/developers/topics/threads#permissions)
-wherever it has this permission. The bot only deletes its own public threads after settlement. If Discord denies
-deletion, the bot leaves the thread archived and continues watching.
+For an existing installation, grant both only in watched parent channels where you want this cleanup.
+
+- [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) lets the bot delete
+  any thread in the channel and [view private threads](https://docs.discord.com/developers/topics/threads#permissions).
+- [Manage Messages](https://docs.discord.com/developers/resources/message#delete-message) lets the bot delete other
+  people’s messages in the channel.
+
+When someone [settles a conversation after Done](https://github.com/jive-sh/skill-sync/blob/9afe3c211a2d68f2ea702e92f556a94791d8fc5f/README.md#comment-watch), the bot posts
+“Marked as done. Resolving conversation…” and waits at least five seconds. If the conversation is still settled,
+the bot permanently deletes only its own public thread and the channel message that started it. If either permission
+is missing at the outset, the bot explains what’s missing once and leaves the conversation open. After granting both,
+send a new `clanker COMPLETE` in the thread.
 
 ## Connect a Slack bot
 
@@ -26,7 +34,7 @@ reconnects, enter both tokens again. Setup is unavailable while two connections 
 The daemon replaces both tokens in a private file and reports the bot name and workspace ID or an error.
 The user token reads threads. Only the bot posts replies and reactions.
 
-See [Comment watch](https://github.com/jive-sh/skill-sync#comment-watch) for the Slack app scopes and channel commands.
+See [Comment watch](https://github.com/jive-sh/skill-sync/blob/9afe3c211a2d68f2ea702e92f556a94791d8fc5f/README.md#comment-watch) for the Slack app scopes and channel commands.
 
 ## Receive comment notifications
 

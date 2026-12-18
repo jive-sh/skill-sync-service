@@ -548,8 +548,9 @@ function discordBotRow(machine) {
     : [
         el("span", { class: "ok small" }, bot.name),
         el("a", { class: "small", href: inviteLink(bot.applicationId), target: "_blank", rel: "noopener" }, "Add " + bot.name + " to a server"),
-        details("discord-permissions:" + machine.machine, [el("span", { class: "small" }, "Why Manage Threads?")],
-          el("p", { class: "small" }, "The bot needs Manage Threads to delete settled threads. This also lets it see private threads. If the bot is already installed, grant this permission only in the channels where it should delete settled threads.")),
+        details("discord-permissions:" + machine.machine, [el("span", { class: "small" }, "Why Manage Threads and Manage Messages?")],
+          el("p", { class: "small" }, "When someone settles a conversation after Done, the bot deletes its own thread and the channel message that started it. The bot can read and reply without either permission."),
+          el("p", { class: "small" }, "Manage Threads also lets the bot view private threads and delete other threads. Manage Messages lets it delete other people’s messages. If the bot is already installed, grant both only in watched parent channels where you want this cleanup.")),
       ];
   const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "paste the bot's token", "aria-label": "Discord bot token for " + machine.name });
   input.value = tokenDrafts.get(machine.machine) ?? "";
