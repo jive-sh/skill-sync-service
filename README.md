@@ -34,7 +34,8 @@ underscores or hyphens, an `organization`, a `machine` name and its existing `de
 A change of sign-in requires a new hash. Use organization credentials provisioned for the server. Keep the
 daemon's tokens on its computer. Never put the array in source control, a dashboard message or a log.
 
-Use strings for all fields. Each combination of platform, tenant and resource must have one destination.
+Use strings for all fields. Configure one destination per Drive file, Discord channel, GitHub repository,
+Slack workspace and channel pair, or Confluence site and page pair.
 
 | `platform` | `tenant` | `resource` | Additional fields |
 | --- | --- | --- | --- |
@@ -58,6 +59,7 @@ provisioning to start the hub's recurring checks.
   domain. The hub registers and renews file watches and lists changed comments and replies before sending their IDs.
 - [Confluence Cloud](https://developer.atlassian.com/cloud/confluence/modules/webhook/) requires an existing Connect
   installation with signed `comment_created` webhooks and permission to read the watched page and comments.
+  Use one route ID for the installation. The hub selects the page within the same site and installation.
 
 The hub checks for recent changes every 30 seconds, including while connected. Discord and Slack deliver reaction
 notifications. The daemon still checks reactions and older conversations on its regular schedule. Google Docs

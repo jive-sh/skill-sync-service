@@ -27,7 +27,7 @@ const Github = Schema.fromJsonString(Schema.Struct({
   issue: Schema.optionalKey(Schema.Struct({ number: Schema.Finite, pull_request: Schema.Unknown })),
   pull_request: Schema.optionalKey(Schema.Struct({ number: Schema.Finite })),
   comment: Schema.optionalKey(Schema.Struct({ node_id: id, created_at: id })),
-  review: Schema.optionalKey(Schema.Struct({ node_id: id, submitted_at: Schema.NullOr(id) })),
+  review: Schema.optionalKey(Schema.Struct({ node_id: id, created_at: Schema.optionalKey(id), submitted_at: Schema.NullOr(id) })),
 }));
 const Confluence = Schema.fromJsonString(Schema.Struct({ comment: Schema.Struct({
   parent: Schema.Struct({ id: Schema.Finite, contentType: Schema.Literal("page") }),
@@ -64,9 +64,11 @@ export async function webhook(input: {
   if (route.platform === "confluence") {
     if (!await connectJwt(request, route, now)) return denied();
     const { comment } = Schema.decodeUnknownSync(Confluence)(raw);
-    if (String(comment.parent.id) !== route.resource) return denied();
+    const target = (input.routes ?? [route]).find(r => r.platform === "confluence" && r.tenant === route.tenant &&
+      r.issuer === route.issuer && r.secret === route.secret && r.organization === route.organization && r.resource === String(comment.parent.id));
+    if (!target) return denied();
     // Connect's qsh binds the URI, not the JSON. The daemon verifies membership and the post with Confluence.
-    await publish(route, { kind: "comment", conversation: route.resource, post: String(comment.id), fallback: false }, "comment/" + comment.id);
+    await publish(target, { kind: "comment", conversation: target.resource, post: String(comment.id), fallback: false }, "comment/" + comment.id);
     return accepted();
   }
   const slack = route.platform === "slack";
@@ -103,6 +105,6 @@ export async function webhook(input: {
   if (!number || !post || payload.action !== (review ? "submitted" : "created")) return accepted();
   // The delivery header isn't signed. Replaying the same body under a different header must have no effect.
   await publish(route, { kind: "comment", conversation: String(number), post: post.node_id, fallback: false,
-    ...creation("created_at" in post ? post.created_at : post.submitted_at ?? undefined) }, "comment/" + post.node_id);
+    ...creation(post.created_at) }, "comment/" + post.node_id);
   return accepted();
 }

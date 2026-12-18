@@ -176,6 +176,14 @@ test("Discord resumes at the persisted sequence, skips other guilds and forwards
 
 const device = { kind: "daemon", machine: route.machine, deviceHash: route.deviceHash, connection: "first" } as const;
 
+test("alternate names and tenant labels cannot give one resource a second recipient", () => {
+  const github = { ...route, platform: "github", token: "fixture", tenant: "42", resource: "Owner/Repo" };
+  const drive = { ...route, platform: "google-doc", clientId: "id", clientSecret: "secret", refreshToken: "refresh" };
+  for (const [original, alias] of [[github, { ...github, resource: "owner/repo" }], [drive, { ...drive, tenant: "OTHER" }]] as const) {
+    expect(routes(JSON.stringify([original, { ...alias, id: "other", machine: "other", organization: "other" }]))).toEqual([]);
+  }
+});
+
 test("an outbox survives a restart, refuses stale or foreign acknowledgements, and redelivers only until confirmed", async () => {
   const db = new Database(":memory:");
   try {
@@ -232,6 +240,17 @@ test("Slack verifies the original bytes, freshness, team and application before 
   expect(sent).toEqual([]);
   await receive(request({ ...slack, event: { type: "reaction_added", item: { type: "message", channel: "CHANNEL", ts: "2.4" } } } as never, "1000"));
   expect(sent).toEqual([{ kind: "reaction", conversation: "2.4", post: "2.4", fallback: false }]);
+});
+
+test("a submitted review webhook never substitutes submission time for missing creation time", async () => {
+  const github = { ...route, platform: "github", token: "fixture", tenant: "42", resource: "owner/repo" } as const;
+  const body = JSON.stringify({ action: "submitted", repository: { id: 42, full_name: github.resource }, pull_request: { number: 7 },
+    review: { node_id: "review", submitted_at: "2026-01-01T00:00:00Z" } });
+  const sent: unknown[] = [];
+  await webhook({ route: github, now: 1000, drive: async () => false, publish: async (_, event) => { sent.push(event); },
+    request: new Request("https://example.test/comments/room", { method: "POST", body,
+      headers: { "x-hub-signature-256": "sha256=" + hmac(body), "x-github-event": "pull_request_review" } }) });
+  expect(sent).toEqual([{ kind: "comment", conversation: "7", post: "review", fallback: false }]);
 });
 
 test("GitHub checks the signed repository ID and Confluence validates the tenant and canonical request hash", async () => {

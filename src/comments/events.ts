@@ -21,11 +21,14 @@ export function routes(config?: string): readonly Route[] {
   if (Option.isNone(decoded)) return [];
   const entries = decoded.value;
   if (new Set(entries.map(r => r.id)).size !== entries.length) return [];
+  // A repository rename or an alternate tenant label must never create a second recipient.
+  const resource = (r: Route) => JSON.stringify([r.platform, r.platform === "github" ? r.tenant :
+    r.platform === "google-doc" || r.platform === "discord" ? r.resource : [r.tenant, r.resource]]);
   return entries.filter(r => {
     if (r.platform === "confluence" && !/^https:\/\/[a-z0-9-]+\.(?:atlassian\.net|jira\.com)$/.test(r.tenant)) return false;
     if (r.platform === "github" && !/^[\w.-]+\/[\w.-]+$/.test(r.resource)) return false;
     // A resource can have only one recipient. A shared app secret never establishes workspace ownership.
-    return entries.filter(other => other.platform === r.platform && other.tenant === r.tenant && other.resource === r.resource).length === 1;
+    return entries.filter(other => resource(other) === resource(r)).length === 1;
   });
 }
 
@@ -43,6 +46,6 @@ export interface Notice {
 export type Publish = (route: Route, notice: Notice, identity: string) => Promise<void>;
 
 export const creation = (time?: string) => {
-  const ms = time ? Date.parse(time) : NaN;
+  const ms = time && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(time) ? Date.parse(time) : NaN;
   return Number.isFinite(ms) ? { createdAt: ms / 1000 } : {};
 };
