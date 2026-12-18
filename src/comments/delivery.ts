@@ -29,15 +29,15 @@ export class CommentDelivery {
     this.routes = routes(env.COMMENT_SOURCES);
     const sql = ctx.storage.sql;
     if (this.routes.length) {
-      sql.exec("CREATE TABLE IF NOT EXISTS comment_events (id TEXT PRIMARY KEY, scope TEXT NOT NULL, event TEXT, sent_to TEXT, accepted INTEGER NOT NULL)");
-      sql.exec("CREATE INDEX IF NOT EXISTS comment_pending ON comment_events(scope) WHERE event IS NOT NULL");
+      sql.exec("CREATE TABLE IF NOT EXISTS comment_events (id TEXT PRIMARY KEY, scope TEXT NOT NULL, event TEXT, sent_to TEXT, last_activity INTEGER NOT NULL)");
+      sql.exec("CREATE INDEX IF NOT EXISTS comment_pending ON comment_events(scope, last_activity) WHERE event IS NOT NULL");
     }
     this.publish = async (route, notice, identity) => {
       const owner = scope(route);
       const id = await sha256Hex(JSON.stringify([owner, identity]));
       const event = JSON.stringify({ type: "commentEvent", id, platform: route.platform, tenant: route.tenant, resource: route.resource,
         ...(route.platform === "discord" ? { bot: route.botId } : {}), ...notice });
-      const inserted = sql.exec("INSERT OR IGNORE INTO comment_events VALUES (?, ?, ?, NULL, ?)", id, owner, event, Date.now());
+      const inserted = sql.exec("INSERT OR IGNORE INTO comment_events VALUES (?, ?, ?, NULL, 0)", id, owner, event);
       if (inserted.rowsWritten) await this.flush(route, id);
     };
     this.drive = new DriveComments(ctx.storage, this.publish);
@@ -80,7 +80,7 @@ export class CommentDelivery {
       }),
     ]);
     // A disconnection never expires unacknowledged work. Only compact acknowledged replay keys.
-    this.ctx.storage.sql.exec("DELETE FROM comment_events WHERE event IS NULL AND accepted < ?", now - 7 * 86400000);
+    this.ctx.storage.sql.exec("DELETE FROM comment_events WHERE event IS NULL AND last_activity < ?", now - 7 * 86400000);
   }
 
   private async current(route: Route) {
@@ -97,14 +97,16 @@ export class CommentDelivery {
   private async flush(route: Route, id?: string) {
     const sql = this.ctx.storage.sql;
     const owner = scope(route);
+    // Rotate attempts so an unavailable batch cannot strand later messages across reconnects.
     const pending = () => sql.exec<{ id: string; event: string }>(
-      "SELECT id, event FROM comment_events WHERE scope = ? AND event IS NOT NULL AND (? IS NULL OR id = ?) ORDER BY rowid LIMIT 100",
-      owner, id ?? null, id ?? null).toArray();
+      "SELECT id, event FROM comment_events WHERE scope = ? AND event IS NOT NULL " +
+      (id ? "AND id = ?" : "ORDER BY last_activity, rowid LIMIT 100"),
+      owner, ...(id ? [id] : [])).toArray();
     if (!pending().length) return;
     const target = await this.current(route);
     if (!target) return;
     for (const event of pending()) {
-      sql.exec("UPDATE comment_events SET sent_to = ? WHERE id = ?", target.device.connection, event.id);
+      sql.exec("UPDATE comment_events SET sent_to = ?, last_activity = max(last_activity + 1, ?) WHERE id = ?", target.device.connection, Date.now(), event.id);
       target.socket.send(event.event);
     }
   }
@@ -113,8 +115,8 @@ export class CommentDelivery {
     for (const route of this.routes) {
       if (route.machine !== device.machine || route.deviceHash !== device.deviceHash) continue;
       if ((await this.current(route))?.device.connection !== device.connection) return;
-      const result = this.ctx.storage.sql.exec("UPDATE comment_events SET event = NULL WHERE id = ? AND scope = ? AND sent_to = ? AND event IS NOT NULL",
-        id, scope(route), device.connection);
+      const result = this.ctx.storage.sql.exec("UPDATE comment_events SET event = NULL, last_activity = ? WHERE id = ? AND scope = ? AND sent_to = ? AND event IS NOT NULL",
+        Date.now(), id, scope(route), device.connection);
       if (result.rowsWritten) return;
     }
   }

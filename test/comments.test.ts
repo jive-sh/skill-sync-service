@@ -246,22 +246,46 @@ test("alternate names and tenant labels cannot give one resource a second recipi
   }
 });
 
+function outbox(db: Database) {
+  const sent: string[] = [];
+  let current = { ...device, connection: "first" };
+  const socket = { readyState: 1, deserializeAttachment: () => current, send: (event: string) => sent.push(event) };
+  let valid = true;
+  const storage = { getAlarm: async () => 1, sql: { exec(sql: string, ...args: string[]) {
+    const q = db.query(sql);
+    if (sql.startsWith("SELECT")) return { toArray: () => q.all(...args) };
+    return { rowsWritten: q.run(...args).changes };
+  } } };
+  const hub = () => new CommentDelivery({ storage, getWebSockets: () => [socket] } as never, {
+    COMMENT_SOURCES: JSON.stringify([route]),
+    DB: { prepare: () => ({ bind: (hash: string, machine: string) => ({ first: async () => valid && hash === route.deviceHash && machine === route.machine ? {} : null }) }) },
+  } as never);
+  return { hub, sent, socket, connect: (connection: string) => current = { ...device, connection }, authorize: (allow: boolean) => { valid = allow; } };
+}
+
+test("the first hundred missing posts cannot block later deliveries after a restart", async () => {
+  const db = new Database(":memory:");
+  try {
+    const { hub, sent, socket } = outbox(db);
+    const offline = hub();
+    socket.readyState = 3;
+    for (let i = 1; i <= 101; i++) {
+      const result = await offline.receive(request({ ...slack, event: { ...slack.event, ts: i + ".500" } }));
+      expect(result.status).toBe(204);
+    }
+    expect(sent).toHaveLength(0);
+    socket.readyState = 1;
+    await hub().start(device);
+    expect(sent).toHaveLength(100);
+    await hub().start(device);
+    expect(new Set(sent).size).toBe(101);
+  } finally { db.close(); }
+});
+
 test("an outbox survives a restart, refuses stale or foreign acknowledgements, and redelivers only until confirmed", async () => {
   const db = new Database(":memory:");
   try {
-    const sent: string[] = [];
-    let current = { ...device, connection: "first" };
-    const socket = { readyState: 1, deserializeAttachment: () => current, send: (event: string) => sent.push(event) };
-    let valid = true;
-    const storage = { getAlarm: async () => 1, sql: { exec(sql: string, ...args: string[]) {
-      const q = db.query(sql);
-      if (sql.startsWith("SELECT")) return { toArray: () => q.all(...args) };
-      return { rowsWritten: q.run(...args).changes };
-    } } };
-    const hub = () => new CommentDelivery({ storage, getWebSockets: () => [socket] } as never, {
-      COMMENT_SOURCES: JSON.stringify([route]),
-      DB: { prepare: () => ({ bind: (hash: string, machine: string) => ({ first: async () => valid && hash === route.deviceHash && machine === route.machine ? {} : null }) }) },
-    } as never);
+    const { hub, sent, socket, connect, authorize } = outbox(db);
     const first = hub();
     expect((await first.receive(request())).status).toBe(204);
     await first.receive(request());
@@ -270,11 +294,11 @@ test("an outbox survives a restart, refuses stale or foreign acknowledgements, a
     expect(event).toMatchObject({ type: "commentEvent", platform: "slack", createdAt: 120.5, fallback: false });
     expect(sent[0]).not.toMatch(/private|never-forward|signing key/);
     const restarted = hub();
-    current = { ...device, connection: "second" };
-    valid = false;
+    const current = connect("second");
+    authorize(false);
     await restarted.start(current);
     expect(sent).toHaveLength(1);
-    valid = true;
+    authorize(true);
     await restarted.start(current);
     await restarted.acknowledge(device, event.id);
     await restarted.acknowledge({ ...current, deviceHash: "b".repeat(64) }, event.id);
