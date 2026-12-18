@@ -8,7 +8,10 @@ const Frame = Schema.fromJsonString(Schema.Struct({
 }));
 const Hello = Schema.Struct({ heartbeat_interval: Schema.Finite });
 const Ready = Schema.Struct({ session_id: Schema.NonEmptyString, resume_gateway_url: Schema.NonEmptyString, user: Schema.Struct({ id: snowflake }) });
-const Channel = Schema.Struct({ id: snowflake, guild_id: snowflake, parent_id: Schema.NullOr(snowflake), owner_id: Schema.optionalKey(snowflake) });
+const ChannelInfo = Schema.Struct({ id: snowflake, parent_id: Schema.optionalKey(Schema.NullOr(snowflake)), owner_id: Schema.optionalKey(snowflake) });
+const Channel = Schema.Struct({ ...ChannelInfo.fields, guild_id: snowflake });
+const Guild = Schema.Struct({ id: snowflake, channels: Schema.Array(ChannelInfo), threads: Schema.Array(ChannelInfo) });
+const ThreadList = Schema.Struct({ guild_id: snowflake, threads: Schema.Array(ChannelInfo) });
 const Message = Schema.Struct({ guild_id: snowflake, channel_id: snowflake, id: snowflake, timestamp: Schema.String,
   author: Schema.Struct({ id: snowflake, bot: Schema.optionalKey(Schema.Boolean) }) });
 const Reaction = Schema.Struct({ guild_id: snowflake, channel_id: snowflake, message_id: snowflake, user_id: snowflake });
@@ -100,9 +103,30 @@ export class DiscordGateway {
   }
 
   private async dispatch(type: string, data: unknown, identity: string) {
-    if (type === "THREAD_CREATE" || type === "THREAD_UPDATE") {
+    // Guild snapshots include channel IDs without a guild_id. Cache them to avoid a REST lookup for
+    // every unrelated channel in a watched guild. An evicted object resolves only uncached channels.
+    if (type === "GUILD_CREATE") {
+      const guild = Schema.decodeUnknownOption(Guild)(data);
+      if (Option.isSome(guild) && this.routes.some(r => r.tenant === guild.value.id)) {
+        for (const entry of [...guild.value.channels, ...guild.value.threads]) this.threads.set(entry.id, { ...entry, guild_id: guild.value.id });
+      }
+      return;
+    }
+    if (type === "THREAD_LIST_SYNC") {
+      const list = Schema.decodeUnknownOption(ThreadList)(data);
+      if (Option.isSome(list) && this.routes.some(r => r.tenant === list.value.guild_id)) {
+        for (const entry of list.value.threads) this.threads.set(entry.id, { ...entry, guild_id: list.value.guild_id });
+      }
+      return;
+    }
+    if (type === "CHANNEL_DELETE" || type === "THREAD_DELETE") {
+      const removed = Schema.decodeUnknownOption(ChannelInfo)(data);
+      if (Option.isSome(removed)) this.threads.delete(removed.value.id);
+      return;
+    }
+    if (["CHANNEL_CREATE", "CHANNEL_UPDATE", "THREAD_CREATE", "THREAD_UPDATE"].includes(type)) {
       const thread = Schema.decodeUnknownOption(Channel)(data);
-      if (Option.isSome(thread)) this.threads.set(thread.value.id, thread.value);
+      if (Option.isSome(thread) && this.routes.some(r => r.tenant === thread.value.guild_id)) this.threads.set(thread.value.id, thread.value);
       return;
     }
     if (!["MESSAGE_CREATE", "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE"].includes(type)) return;
@@ -120,7 +144,9 @@ export class DiscordGateway {
           headers: { authorization: "Bot " + bot.botToken }, redirect: "error", signal: AbortSignal.timeout(5000),
         });
         if (!response.ok) return;
-        thread = Schema.decodeUnknownSync(Channel)(await response.json());
+        const decoded = Schema.decodeUnknownOption(Channel)(await response.json());
+        if (Option.isNone(decoded)) return;
+        thread = decoded.value;
         this.threads.set(thread.id, thread);
       }
       if (thread.guild_id !== e.guild_id || thread.owner_id !== bot.botId || thread.id !== e.channel_id) return;

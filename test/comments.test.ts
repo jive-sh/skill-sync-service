@@ -66,6 +66,55 @@ test("Drive verifies each channel before reading all changed comment pages and c
   expect(JSON.stringify([...data.values()])).not.toContain(channel!.token);
 });
 
+test("an offline Slack reaction change wakes just its message once without dating the reaction", async () => {
+  const { storage } = memory();
+  const sent: unknown[] = [];
+  let count = 1;
+  const fake = async (url: string) => url.endsWith("/auth.test") ? Response.json({ ok: true, team_id: route.tenant }) :
+    Response.json({ ok: true, messages: [{ ts: "2.500", bot_id: "BOT", reactions: [{ name: "+1", count }] }] });
+  const check = () => reconcile(route, async (_, event) => { sent.push(event); }, 30000, fake as never, storage);
+  await check();
+  expect(sent).toEqual([]);
+  count++;
+  await check();
+  await check();
+  expect(sent).toEqual([{ kind: "reaction", conversation: "2.500", post: "2.500", fallback: true }]);
+});
+
+test("reconciliation refuses a mismatched installation before fetching any messages", async () => {
+  const targets = [
+    route,
+    { ...route, platform: "discord", botId: "77" },
+    { ...route, platform: "github", resource: "owner/repo", tenant: "42", token: "test" },
+  ] as const;
+  for (const target of targets) {
+    const sent: unknown[] = [];
+    let calls = 0;
+    const fake = async () => {
+      calls++;
+      return Response.json({ ok: true, team_id: "OTHER", id: "CHANNEL", guild_id: "OTHER",
+        data: { repository: { databaseId: 43, nameWithOwner: "owner/repo", pullRequests: { nodes: [] } } } });
+    };
+    await expect(reconcile(target, async (_, event) => { sent.push(event); }, 0, fake as never)).rejects.toThrow("does not match");
+    expect(calls).toBe(1);
+    expect(sent).toEqual([]);
+  }
+});
+
+test("GitHub checks submitted reviews against the checkpoint and keeps creation time separate", async () => {
+  const target = { ...route, platform: "github", tenant: "42", resource: "owner/repo", token: "test" } as const;
+  const now = Date.now();
+  const review = { id: "review", createdAt: new Date(now - 60000).toISOString(), submittedAt: new Date(now).toISOString() };
+  const fake = async (url: string) => url.endsWith("/graphql") ? Response.json({
+    data: { repository: { databaseId: 42, nameWithOwner: target.resource, pullRequests: { nodes: [
+      { number: 7, reviews: { nodes: [review, { ...review, id: "draft", submittedAt: null }, { ...review, id: "old", submittedAt: review.createdAt }] } },
+    ] } } },
+  }) : Response.json([]);
+  const sent: unknown[] = [];
+  await reconcile(target, async (_, event) => { sent.push(event); }, now - 30000, fake as never);
+  expect(sent).toEqual([{ kind: "comment", conversation: "7", post: "review", createdAt: (now - 60000) / 1000, fallback: true }]);
+});
+
 test("the 30-second Discord check finds missed replies only in the organization's own changed threads", async () => {
   const r = { ...route, platform: "discord", tenant: "123", botId: "77", resource: "12" } as const;
   const now = Date.now();
@@ -74,6 +123,7 @@ test("the 30-second Discord check finds missed replies only in the organization'
   const fake = async (url: string) => {
     const path = new URL(url).pathname;
     urls.push(path);
+    if (path.endsWith("/channels/12")) return Response.json({ id: "12", guild_id: "123" });
     if (path.endsWith("/threads/active")) return Response.json({ threads: [thread, { ...thread, id: "56", parent_id: "99" },
       { ...thread, id: "67", owner_id: "99" }, { ...thread, id: "78", last_message_id: "1" }, { ...thread, id: "89", guild_id: "999" }] });
     const message = { id: "55", timestamp: new Date(now).toISOString(), channel_id: "34", author: {} };
@@ -81,7 +131,7 @@ test("the 30-second Discord check finds missed replies only in the organization'
   };
   const sent: unknown[] = [];
   await reconcile(r, async (_, event) => { sent.push(event); }, now - 30000, fake as never);
-  expect(urls).toEqual(["/api/v10/channels/12/messages", "/api/v10/guilds/123/threads/active", "/api/v10/channels/34/messages"]);
+  expect(urls).toEqual(["/api/v10/channels/12", "/api/v10/channels/12/messages", "/api/v10/guilds/123/threads/active", "/api/v10/channels/34/messages"]);
   expect(sent).toEqual([{ kind: "comment", conversation: "34", post: "55", createdAt: now / 1000, fallback: true }]);
 });
 
@@ -106,14 +156,21 @@ test("Discord resumes at the persisted sequence, skips other guilds and forwards
   const reaction = { guild_id: "123", channel_id: "12", message_id: "34", user_id: "56" };
   first.frame({ op: 0, t: "MESSAGE_REACTION_ADD", s: 2, d: { ...reaction, guild_id: "999" } });
   first.frame({ op: 0, t: "MESSAGE_REACTION_ADD", s: 3, d: reaction });
+  first.frame({ op: 0, t: "GUILD_CREATE", s: 4, d: { id: "123", channels: [{ id: "12" }, { id: "900" }],
+    threads: [{ id: "800", parent_id: "12", owner_id: "77" }, { id: "700", parent_id: "12", owner_id: "78" }] } });
+  const post = { guild_id: "123", id: "456", author: { id: "56" }, timestamp: "2026-01-01T00:00:00Z" };
+  for (const [index, channel_id] of ["900", "700", "800"].entries()) {
+    first.frame({ op: 0, t: "MESSAGE_CREATE", s: index + 5, d: { ...post, channel_id } });
+  }
   await Bun.sleep(1);
   first.frame({ op: 7, d: null });
-  expect(notices).toEqual([{ kind: "reaction", conversation: "12", post: "34", fallback: false }]);
+  expect(notices).toEqual([{ kind: "reaction", conversation: "12", post: "34", fallback: false },
+    { kind: "comment", conversation: "800", post: "456", fallback: false, createdAt: Date.parse(post.timestamp) / 1000 }]);
   expect(JSON.stringify([...data.values()])).not.toContain(r.botToken);
   const second = new Socket();
   await gateway(second).connect();
   second.frame(hello);
-  expect(frames.at(-1)).toMatchObject({ op: 6, d: { session_id: "session", seq: 3 } });
+  expect(frames.at(-1)).toMatchObject({ op: 6, d: { session_id: "session", seq: 7 } });
   second.frame({ op: 7, d: null });
 });
 

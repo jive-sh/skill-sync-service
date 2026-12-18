@@ -75,7 +75,7 @@ export class CommentDelivery {
         if (r.platform === "google-doc") return this.drive.changes(r, true);
         const key = "checked:" + scope(r);
         const since = await this.ctx.storage.get<number>(key) ?? now - 30000;
-        await reconcile(r, this.publish, since - 1000);
+        await reconcile(r, this.publish, since - 1000, fetch, this.ctx.storage);
         await this.ctx.storage.put(key, now);
       }),
     ]);
