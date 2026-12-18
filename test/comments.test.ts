@@ -47,7 +47,7 @@ test("Drive verifies each channel before reading all changed comment pages and c
     const post = { id: "root", createdTime: time, modifiedTime: time };
     if (!url.searchParams.has("pageToken")) return Response.json({ comments: [post], nextPageToken: "next" });
     if (pages === 2) return new Response(null, { status: 503 });
-    return Response.json({ comments: [{ ...post, id: "second", replies: [{ ...post, id: "reply" }] }] });
+    return Response.json({ comments: [{ ...post, id: "second", createdTime: new Date(Date.now() - 3600000).toISOString(), replies: [{ ...post, id: "reply" }] }] });
   };
   const drive = new DriveComments(storage, async (_, event) => { received.push(event.post); }, fake as never);
   await drive.renew(r);
@@ -59,19 +59,42 @@ test("Drive verifies each channel before reading all changed comment pages and c
   await expect(drive.notify(r, headers)).rejects.toThrow();
   expect(data.has("drive:" + scope(r))).toBe(false);
   expect(await drive.notify(r, headers)).toBe(true);
-  expect(received).toEqual(["root", "root", "second", "reply"]);
+  expect(received).toEqual(["root", "root", "reply", "second"]);
   expect(data.get("drive:" + scope(r))).toBe(Date.parse(time));
   expect(await drive.notify(r, headers)).toBe(true);
   expect(pages).toBe(4);
   expect(JSON.stringify([...data.values()])).not.toContain(channel!.token);
 });
 
+test("Confluence rotates replies and keeps the time since each thread was checked", async () => {
+  const { storage } = memory();
+  const page = { ...route, platform: "confluence", tenant: "https://org.atlassian.net", resource: "3", issuer: "app", authorization: "test" } as const;
+  const now = Date.now();
+  const sent: string[] = [];
+  const fake = async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path.includes("footer-comments")) return Response.json({ results: [] });
+    if (path.includes("/pages/")) return Response.json({ results: [{ id: "4" }, { id: "5" }, { id: "6" }] });
+    return Response.json({ results: path.includes("/6/children") ? [{ id: "7", createdAt: new Date(now - 20000).toISOString() }] : [] });
+  };
+  const check = (since: number) => reconcile(page, async (_, e) => { sent.push(e.post); }, since, fake as never, storage);
+  await check(now - 30000);
+  expect(sent).toEqual([]);
+  await check(now);
+  expect(sent).toEqual(["7"]);
+});
+
 test("an offline Slack reaction change wakes just its message once without dating the reaction", async () => {
   const { storage } = memory();
   const sent: unknown[] = [];
   let count = 1;
-  const fake = async (url: string) => url.endsWith("/auth.test") ? Response.json({ ok: true, team_id: route.tenant }) :
-    Response.json({ ok: true, messages: [{ ts: "2.500", bot_id: "BOT", reactions: [{ name: "+1", count }] }] });
+  const fake = async (url: string, init: RequestInit) => {
+    if (url.endsWith("/auth.test")) {
+      expect(init.method).toBe("POST");
+      return Response.json({ ok: true, team_id: route.tenant });
+    }
+    return Response.json({ ok: true, messages: [{ ts: "2.500", bot_id: "BOT", reactions: [{ name: "+1", count }] }] });
+  };
   const check = () => reconcile(route, async (_, event) => { sent.push(event); }, 30000, fake as never, storage);
   await check();
   expect(sent).toEqual([]);

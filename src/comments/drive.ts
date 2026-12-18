@@ -91,7 +91,11 @@ export class DriveComments {
       const page = Schema.decodeUnknownSync(Comments)(await response.json());
       for (const comment of page.comments) {
         if (comment.deleted) continue;
-        for (const post of [comment, ...comment.replies ?? []]) {
+        // A new reply also changes its parent's modifiedTime. Deliver the actual new post before an
+        // older head can wake the same thread and make the reply appear to be a fallback discovery.
+        const posts = [comment, ...comment.replies ?? []].sort((a, b) =>
+          Number(Date.parse(b.createdTime) >= since) - Number(Date.parse(a.createdTime) >= since));
+        for (const post of posts) {
           const modified = Date.parse(post.modifiedTime);
           if (post.deleted || !(modified >= since)) continue;
           await this.publish(r, { kind: "comment", conversation: comment.id, post: post.id, ...creation(post.createdTime), fallback },

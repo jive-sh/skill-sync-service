@@ -78,7 +78,12 @@ export async function reconcile(r: Exclude<Route, { platform: "google-doc" }>, p
       await changed(t.id);
     }
   } else if (r.platform === "slack") {
-    const identity = Schema.decodeUnknownSync(Workspace)(await get("https://slack.com/api/auth.test", "Bearer " + r.botToken));
+    const auth = await request("https://slack.com/api/auth.test", {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
+      headers: { authorization: "Bearer " + r.botToken, "content-type": "application/json" }, body: "{}",
+    });
+    if (!auth.ok) throw new Error("Slack identity check unavailable");
+    const identity = Schema.decodeUnknownSync(Workspace)(await auth.json());
     if (identity.team_id !== r.tenant) throw new Error("Slack watch does not match its workspace");
     const history = Schema.decodeUnknownSync(Slack)(await get("https://slack.com/api/conversations.history?limit=100&channel=" + encodeURIComponent(r.resource), "Bearer " + r.botToken));
     await reactions(r.resource, Object.fromEntries(history.messages.map(m =>
@@ -119,6 +124,22 @@ export async function reconcile(r: Exclude<Route, { platform: "google-doc" }>, p
       const url = r.tenant + "/wiki/api/v2/pages/" + encodeURIComponent(r.resource) + "/" + location + "-comments?sort=-created-date&limit=100";
       const comments = Schema.decodeUnknownSync(Confluence)(await get(url, r.authorization));
       for (const m of comments.results) if (m.createdAt && Date.parse(m.createdAt) >= since) await report(r.resource, m.id, m.createdAt);
+      // Page lists contain roots only. Rotate child reads to bound subrequests on a busy page.
+      // Keep a separate time for each thread so the interval between its turns is covered.
+      const key = "replies:" + scope(r) + ":" + location;
+      const previous = await storage?.get<Record<string, number>>(key) ?? {};
+      const checked = Object.fromEntries(comments.results.map(m => [m.id, previous[m.id] ?? since]));
+      const next = [...comments.results].sort((a, b) => checked[a.id]! - checked[b.id]!).slice(0, 2);
+      for (const thread of next) {
+        const before = Date.now();
+        const children = r.tenant + "/wiki/api/v2/" + location + "-comments/" + encodeURIComponent(thread.id) + "/children?sort=-created-date&limit=100";
+        const replies = Schema.decodeUnknownSync(Confluence)(await get(children, r.authorization));
+        for (const reply of replies.results) {
+          if (reply.createdAt && Date.parse(reply.createdAt) >= checked[thread.id]! - 1000) await report(r.resource, reply.id, reply.createdAt);
+        }
+        checked[thread.id] = before;
+      }
+      await storage?.put(key, checked);
     }
   }
 }

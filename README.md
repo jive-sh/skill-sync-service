@@ -62,5 +62,6 @@ provisioning to start the hub's recurring checks.
   Use one route ID for the installation. The hub selects the page within the same site and installation.
 
 The hub checks for recent changes every 30 seconds, including while connected. Discord and Slack deliver reaction
-notifications. The daemon still checks reactions and older conversations on its regular schedule. Google Docs
+notifications. The server also compares recent reaction counts and rotates checks of Confluence replies.
+The daemon still checks reactions and older conversations on its regular schedule. Google Docs
 uses replies for approvals. Only a currently authorized, unambiguous connection can acknowledge a pending event.
