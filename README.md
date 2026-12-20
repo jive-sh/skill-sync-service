@@ -7,9 +7,12 @@ This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive
 On **Skills & computers**, set the **Discord bot** token for an online computer. Once the daemon verifies the bot,
 select **Add ‹bot name› to a server** and choose the server in Discord.
 
-The invite requests View Channel, Send Messages, Add Reactions, Read Message History, Create Public Threads and
-Send Messages in Threads. It also requests two permissions for deleting settled conversations. The bot can read
-and reply without either management permission.
+The invite requests View Channel, Send Messages, Add Reactions, Read Message History, Create Public Threads,
+Send Messages in Threads and Attach Files. For an existing installation, allow Attach Files in the watched
+parent channel to enable image replies. Text replies work without it.
+
+The invite also requests two permissions for deleting settled conversations. The bot can read and reply
+without either management permission.
 
 For an existing installation, grant both only in watched parent channels where you want this cleanup.
 

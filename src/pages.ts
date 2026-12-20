@@ -548,7 +548,8 @@ function discordBotRow(machine) {
     : [
         el("span", { class: "ok small" }, bot.name),
         el("a", { class: "small", href: inviteLink(bot.applicationId), target: "_blank", rel: "noopener" }, "Add " + bot.name + " to a server"),
-        details("discord-permissions:" + machine.machine, [el("span", { class: "small" }, "Why Manage Threads and Manage Messages?")],
+        details("discord-permissions:" + machine.machine, [el("span", { class: "small" }, "Which permissions does the bot need?")],
+          el("p", { class: "small" }, "The bot needs Attach Files for image replies. If the bot is already installed, allow Attach Files in the watched parent channel. Text replies work without it."),
           el("p", { class: "small" }, "When someone settles a conversation after Done, the bot deletes its own thread and the channel message that started it. The bot can read and reply without either permission."),
           el("p", { class: "small" }, "Manage Threads also lets the bot view private threads and delete other threads. Manage Messages lets it delete other people’s messages. If the bot is already installed, grant both only in watched parent channels where you want this cleanup.")),
       ];
