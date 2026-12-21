@@ -219,6 +219,7 @@ export const dashboardPage = (version: string): Response => new Response(
  #accounts{overflow-x:auto} .nowrap{white-space:nowrap}
 </style></head><body><main>
 <header><h1>Skill sync</h1><span id="live" class="small muted">connecting…</span><span id="published" class="small muted"></span>
+<a class="small" href="/mcp-clients">MCP clients</a>
 <form method="post" action="/logout"><button>Sign out</button></form></header>
 <nav class="tabs" role="tablist">
  <button role="tab" data-tab="accounts">Accounts</button><button role="tab" data-tab="computers">Skills &amp; computers</button><button role="tab" data-tab="refinement">Skill refinement</button>
@@ -741,3 +742,100 @@ setInterval(render, 30000);
 </script></body></html>`,
   { headers: HTML_HEADERS },
 );
+
+/** Dashboard only. A new bearer token never enters a snapshot, URL or browser storage. */
+export function mcpPage(): Response {
+  const response = shell("MCP clients · Skill sync", `
+    <style>
+      fieldset{margin:1rem 0;border:1px solid #8888;border-radius:.4rem}
+      label{display:block;margin:.6rem 0}
+      input,select{max-width:100%;font:inherit}
+      #token{width:100%;box-sizing:border-box}
+      article{padding:1rem 0;border-top:1px solid #8888;overflow-wrap:anywhere}
+      #workflows{overflow-wrap:anywhere}
+    </style>
+    <a href="/">Skill sync</a>
+    <h1>MCP clients</h1>
+    <p>Use the remote endpoint <code id="endpoint"></code> with a dedicated bearer token for each client.</p>
+    <form id="issue">
+      <label>Client name <input name="name" required maxlength="80" placeholder="Claude Tag"></label>
+      <fieldset><legend>Available workflows</legend><div id="workflows">Loading…</div></fieldset>
+      <label>Access <select name="access">
+        <option value="read">Read only</option>
+        <option value="approval">Read and submit with approval</option>
+        <option value="direct">Read and submit directly</option>
+      </select></label>
+      <p>For shared channels, use read only or require approval. Direct access permits submissions without an approval when the workflow allows it.</p>
+      <button>Create token</button>
+    </form>
+    <p role="status" id="status"></p>
+    <section id="secret" hidden>
+      <label>Token shown once <input id="token" readonly type="password" autocomplete="off"></label>
+      <button id="copy">Copy token</button> <button id="clear">Clear</button>
+    </section>
+    <h2>Clients</h2><div id="clients"></div>`, `
+    const byId = id => document.getElementById(id);
+    const say = text => { byId("status").textContent = text; };
+    const clear = () => { byId("token").value = ""; byId("secret").hidden = true; };
+    window.addEventListener("pagehide", clear);
+    byId("endpoint").textContent = location.origin + "/mcp";
+    byId("clear").onclick = clear;
+    byId("copy").onclick = async () => {
+      try { await navigator.clipboard.writeText(byId("token").value); say("Copied."); }
+      catch { byId("token").type = "text"; byId("token").select(); say("Copy the selected token."); }
+    };
+    async function api(data) {
+      const response = await fetch("/dashboard/mcp", data ? {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
+      } : {});
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error || "Request failed");
+      return result;
+    }
+    async function refresh() {
+      const { workflows, clients } = await api();
+      const list = byId("workflows");
+      list.replaceChildren();
+      for (const workflow of workflows) {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "checkbox"; input.name = "workflows"; input.value = workflow.id;
+        label.append(input, " " + workflow.id);
+        list.append(label);
+      }
+      if (!workflows.length) list.textContent = "No connected computers are offering workflows.";
+      const entries = byId("clients");
+      entries.replaceChildren();
+      for (const client of clients) {
+        const row = document.createElement("article");
+        const button = document.createElement("button");
+        button.textContent = "Revoke";
+        button.onclick = async () => {
+          try { await api({ action: "revoke", id: client.id }); clear(); say("Revoked."); await refresh(); }
+          catch (e) { say(e.message); }
+        };
+        row.append(client.name + " · " + client.access + " · " + client.workflows.join(", ") + " ", button);
+        entries.append(row);
+      }
+      if (!clients.length) entries.textContent = "No clients yet.";
+    }
+    byId("issue").onsubmit = async event => {
+      event.preventDefault();
+      const form = event.target;
+      const data = new FormData(form);
+      const button = form.querySelector("button");
+      button.disabled = true;
+      try {
+        const { token } = await api({ action: "issue", name: data.get("name"), access: data.get("access"), workflows: data.getAll("workflows") });
+        form.reset();
+        byId("token").type = "password";
+        byId("token").value = token; byId("secret").hidden = false;
+        say("Keep this token private. It disappears when you leave.");
+        await refresh();
+      } catch (e) { say(e.message); }
+      finally { button.disabled = false; }
+    };
+    refresh().catch(e => say(e.message));`);
+  response.headers.set("content-security-policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+  return response;
+}

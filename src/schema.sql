@@ -145,3 +145,14 @@ CREATE TABLE IF NOT EXISTS machine_refinements (
   refinement  TEXT NOT NULL,
   reported_at INTEGER NOT NULL
 );
+
+-- The client secret is returned once. Each binding pins an exact workflow to the
+-- device that advertised it, so signing in a replacement machine never inherits access.
+CREATE TABLE IF NOT EXISTS mcp_clients (
+  id          TEXT PRIMARY KEY,
+  token_hash  TEXT NOT NULL UNIQUE,
+  name        TEXT NOT NULL,
+  access      TEXT NOT NULL CHECK (access IN ('read', 'approval', 'direct')),
+  bindings    TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
+);

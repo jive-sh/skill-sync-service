@@ -1,3 +1,4 @@
+import { WorkflowHub } from "./mcp";
 import { CommentDelivery } from "./comments/delivery";
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -101,18 +102,24 @@ export class Hub extends DurableObject<Env> {
   /** Words in each SKILL.md content `list` has counted, by its hash: content never changes under a hash, so a count never goes stale. */
   private readonly wordCounts = new Map<string, number>();
 
+  private readonly workflows: WorkflowHub;
   private readonly comments: CommentDelivery;
 
   override async alarm() { await this.comments.alarm(); }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.workflows = new WorkflowHub(ctx, env);
     this.comments = new CommentDelivery(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
+    if (path === "/mcp" || path === "/dashboard/mcp") {
+      try { return await (path === "/mcp" ? this.workflows.mcp(request) : this.workflows.dashboard(request)); }
+      catch { return Response.json({ error: "Workflow service unavailable" }, { status: 503 }); }
+    }
     if (path.startsWith("/comments/")) return this.comments.receive(request);
     if (path === "/changed") {
       this.toDaemons(undefined, { type: "changed" });
@@ -233,6 +240,7 @@ export class Hub extends DurableObject<Env> {
     const message = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)) as unknown;
 
     if (attachment.kind === "daemon") {
+      if (this.workflows.receive(attachment, message)) return;
       if (message && typeof message === "object" && "type" in message && message.type === "commentAck" && "id" in message && typeof message.id === "string") {
         await this.comments.acknowledge(attachment, message.id);
         return;
@@ -411,6 +419,7 @@ export class Hub extends DurableObject<Env> {
   private async disconnected(ws: WebSocket): Promise<void> {
     const attachment = ws.deserializeAttachment() as Attachment;
     if (attachment.kind === "daemon") {
+      this.workflows.disconnected(attachment);
       await this.env.DB.prepare(`UPDATE device_tokens SET last_seen = ?1 WHERE token_hash =
                                    (SELECT token_hash FROM device_tokens WHERE machine = ?2 ORDER BY last_seen DESC LIMIT 1)`)
         .bind(Date.now(), attachment.machine).run();

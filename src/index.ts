@@ -5,7 +5,7 @@ import {
 import { loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
 import type { Env } from "./env";
 import { refinementFigures, type SnapshotTable } from "./hub";
-import { approvePage, dashboardPage, registerPage, signInPage } from "./pages";
+import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from "./pages";
 import { prefsFor, SKILL_OF_PATH } from "./prefs";
 import { devSessionCookie, endSession, hasSession, readDeviceToken } from "./session";
 import { approveSignInRequest, claimSignInRequest, createSignInRequest, openSignInRequest } from "./sign-in-requests";
@@ -16,7 +16,7 @@ export { Hub } from "./hub";
 /**
  * The service behind skill-sync: a file index in D1, file contents in R2 addressed by hash.
  *
- * Two kinds of caller, two kinds of credential. A browser proves a passkey, which opens a session for itself and
+ * MCP clients authenticate to the hub with separate scoped credentials. A browser proves a passkey, which opens a session for itself and
  * approves a machine's sign-in request; the machine's daemon claims its device token (`sign-in-requests.ts`) and
  * presents it on every request. The daemon cannot do a passkey ceremony — it may have no browser, and nobody is
  * watching it — which is the whole reason the exchange exists. Live connections (daemons and dashboards) go to the `Hub` Durable Object.
@@ -37,6 +37,7 @@ export default {
     const method = request.method;
 
     try {
+      if (path === "/mcp" || path === "/dashboard/mcp") return hub(env).fetch(request);
       if (method === "POST" && /^\/comments\/[\w-]+$/.test(path)) {
         return hub(env).fetch(request);
       }
@@ -55,6 +56,9 @@ export default {
       if (method === "POST" && path === "/login/verify") return await loginVerify(request, env);
 
       // Browser routes, authenticated by the session cookie.
+      if (method === "GET" && path === "/mcp-clients") {
+        return (await hasSession(request, env)) ? mcpPage() : Response.redirect(url.origin);
+      }
       if (method === "GET" && path === "/") {
         return (await hasSession(request, env)) ? dashboardPage(env.CF_VERSION_METADATA.id) : signInPage();
       }

@@ -2,6 +2,34 @@
 
 This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive.sh/) and syncs skills across computers.
 
+## Connect an MCP client
+
+A remote client can inspect workflows and submit events to selected computers over the daemon’s
+existing connection. No computer needs an inbound port.
+
+1. Sign in to the dashboard with your passkey and open [MCP clients](https://skill-sync.jive.sh/mcp-clients).
+2. Name the client and select the workflows it can use. The page only lists workflows that an online
+   daemon advertises. Each ID includes the registered machine name, for example `alex-pr-watch`.
+3. Choose **Read only** for discovery or **Read and submit with approval** for a shared agent.
+   Reserve **Read and submit directly** for trusted automation. It bypasses the approval requirement
+   only for events whose workflow permits direct submission.
+4. Select **Create token**. Store the token in the client’s credential manager. The dashboard shows
+   it once. Use Streamable HTTP at `https://skill-sync.jive.sh/mcp` with an `Authorization` header
+   consisting of `Bearer`, a space and the token. Keep it out of chat, URLs and logs.
+5. Call `workflows_list`, then `workflows_describe` with the exact returned ID as `workflow`.
+   Use `workflows_list_tasks` and `workflows_get_task` to inspect work. Clients with submission
+   access also get `workflows_submit_event`, which takes `workflow`, `event`, `fields`, a stable
+   `requestId` and the `approval` for that action unless direct access applies.
+
+For [Claude Tag](https://claude.com/docs/claude-tag/admins/connections/custom#add-a-custom-mcp-server),
+start from the intended channel’s settings to limit access to that channel. Choose **MCP Connector**
+and **Fixed headers**. A connector added from the organization-wide connector list may apply everywhere.
+
+The server never reroutes a request to another device. A disconnected machine, duplicate machine
+connections or an ambiguous workflow ID prevent delivery. A timeout leaves submission status unknown.
+Retry with the same client, request ID, approval and fields. Select **Revoke** on the dashboard to
+disable a token. After signing a computer out and in again, issue a new token for its new device credential.
+
 ## Invite a Discord bot
 
 On **Skills & computers**, set the **Discord bot** token for an online computer. Once the daemon verifies the bot,

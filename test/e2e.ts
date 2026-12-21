@@ -341,13 +341,13 @@ check("a folder that comes back is new: unticked, its old skills gone", Bun.deep
 // Signing a machine in through a sign-in request, with the daemon's own calls: the page approves, only the claim
 // secret collects the token, once. /dev/approve stands in for the passkey, which needs a real authenticator.
 const { openSignInRequest, claimSignInRequest } = await import(`${SS}/server.ts`);
-const opened = await openSignInRequest({ endpoint: E, machine: "D" });
+const opened = await openSignInRequest({ endpoint: E, machine: "d" });
 const requestId = new URL(opened.url).searchParams.get("request");
 // wrangler dev serves this service as its production host, so the page is fetched from the local copy by path.
 const approvePageHere = `${E}/approve?request=${requestId}`;
 check("a sign-in request gives a page on this service and a claim secret", new URL(opened.url).pathname === "/approve" && requestId !== null
   && typeof opened.claimSecret === "string" && !opened.url.includes(opened.claimSecret), opened.url);
-check("the page names the machine it signs in", (await (await fetch(approvePageHere)).text()).includes("Signing in <strong>D</strong>"));
+check("the page names the machine it signs in", (await (await fetch(approvePageHere)).text()).includes("Signing in <strong>d</strong>"));
 check("before approval the claim is pending", (await claimSignInRequest({ endpoint: E, claimSecret: opened.claimSecret })).state === "pending");
 check("a wrong secret claims nothing", (await claimSignInRequest({ endpoint: E, claimSecret: "guess" })).state === "expired");
 check("approving needs a passkey", (await fetch(`${E}/dev/approve?request=${requestId}`, { method: "POST" })).status === 401);
@@ -355,8 +355,8 @@ check("approved with the passkey", (await fetch(`${E}/dev/approve?request=${requ
 const claimed = await claimSignInRequest({ endpoint: E, claimSecret: opened.claimSecret });
 check("the claim then carries the machine's token", claimed.state === "approved", claimed.state);
 const issued = claimed.state === "approved" ? claimed.token : "";
-check("the token works for D", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, "x-skill-sync-machine": "D" } })).status === 200);
-check("and only for D", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, "x-skill-sync-machine": "E" } })).status === 403);
+check("the token works for d", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, "x-skill-sync-machine": "d" } })).status === 200);
+check("and only for d", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, "x-skill-sync-machine": "E" } })).status === 403);
 check("a request yields its token once", (await claimSignInRequest({ endpoint: E, claimSecret: opened.claimSecret })).state === "expired");
 check("its page then says it expired", (await (await fetch(approvePageHere)).text()).includes("has expired"));
 check("a sign-in request needs a machine name", (await fetch(`${E}/cli/sign-in-requests`, { method: "POST", body: "{}" })).status === 400);

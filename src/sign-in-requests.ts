@@ -1,3 +1,4 @@
+import { machineId } from "./machine-id";
 import type { SignInClaim, SignInRequestCreated } from "@jive-sh/skill-sync";
 import type { Env } from "./env";
 import { randomToken } from "./session";
@@ -27,6 +28,12 @@ export async function createSignInRequest(request: Request, env: Env): Promise<R
   const machine = typeof body.machine === "string" ? body.machine.trim() : "";
   if (machine === "" || machine.length > MAX_MACHINE_LENGTH || /[\u0000-\u001f]/.test(machine)) {
     return json({ error: `machine must be a name of 1 to ${MAX_MACHINE_LENGTH} characters` }, 400);
+  }
+  if (!machineId.test(machine)) {
+    const existing = await env.DB.prepare(
+      "SELECT 1 FROM device_tokens WHERE machine=?1 UNION ALL SELECT 1 FROM folders WHERE machine=?1 LIMIT 1",
+    ).bind(machine).first();
+    if (!existing) return json({ error: "Use lowercase letters and digits separated by single hyphens for a new machine." }, 400);
   }
   const requestId = randomToken();
   const claimSecret = randomToken();
