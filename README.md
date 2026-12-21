@@ -112,3 +112,17 @@ The hub checks for recent changes every 30 seconds, including while connected. D
 notifications. The server also compares recent reaction counts and rotates checks of Confluence replies.
 The daemon still checks reactions and older conversations on its regular schedule. Google Docs
 uses replies for approvals. Only a currently authorized, unambiguous connection can acknowledge a pending event.
+
+## Deploy the Worker
+
+A push to `main` runs the shared Jive pipeline. The production job builds the dashboard,
+looks up the Jive organization server and requests a five-minute Cloudflare credential
+for `jive-skill-sync` using its GitHub Actions identity. Only then can Wrangler apply
+the D1 schema and deploy the Worker. There is no repository secret fallback.
+
+The organization owner connects Cloudflare with **Deployments** selected and enables
+**Sensitive scopes → Account API Token Provisioning** on Cloudflare’s consent page.
+The repository needs the **deploy** grant for this Worker on that connection. If the
+connection is replaced, update its ID in [the deploy hook](ci/deploy.ts) and grant the
+repository access on the new connection. Cloudflare scopes the temporary credential
+to the account, so it can write other Workers and D1 databases until it expires.
