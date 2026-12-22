@@ -148,8 +148,8 @@ test("hyphens in machine IDs and workflows cannot collide: each ID names one mac
   expect(alex.sent.map(m => m.workflow)).toEqual(["pr-watch"]);
   hub.receive(alexPr.owner, { type: "workflowResult", id: alexPr.sent[0].id, ok: true, value: "a" });
   hub.receive(alex.owner, { type: "workflowResult", id: alex.sent[0].id, ok: true, value: "b" });
-  expect(JSON.stringify(await first)).toContain('"a"');
-  expect(JSON.stringify(await second)).toContain('"b"');
+  expect((await first).content[0].text).toBe('"a"');
+  expect((await second).content[0].text).toBe('"b"');
 });
 
 test("renaming a machine keeps every client's workflows, now under the new ID, and the old ID stops routing", async () => {
