@@ -3,7 +3,7 @@ import { Option, Schema } from "effect";
 const id = Schema.NonEmptyString;
 const binding = {
   id: id.check(Schema.isPattern(/^[a-zA-Z0-9_-]+$/)),
-  organization: id, machine: id, deviceHash: id.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  organization: id, deviceHash: id.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
   tenant: id, resource: id,
 };
 const route = Schema.Union([
@@ -32,7 +32,7 @@ export function routes(config?: string): readonly Route[] {
   });
 }
 
-export const scope = (r: Route) => JSON.stringify([r.organization, r.id, r.platform, r.tenant, r.resource, r.machine, r.deviceHash,
+export const scope = (r: Route) => JSON.stringify([r.organization, r.id, r.platform, r.tenant, r.resource, r.deviceHash,
   r.platform === "discord" ? r.botId : r.platform === "slack" ? r.appId : r.platform === "confluence" ? r.issuer : ""]);
 
 export interface Notice {

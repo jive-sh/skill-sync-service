@@ -23,7 +23,7 @@ export interface RefinementSource {
   /** Calls `listener` after each report or snapshot; returns how to stop. */
   readonly subscribe: (listener: () => void) => () => void;
   /** Sends a limit to a computer's daemon through the hub; fails when the page or the computer is not connected. */
-  readonly setLimit: (machine: string, change: LimitChange) => Promise<void>;
+  readonly setLimit: (machineKey: string, change: LimitChange) => Promise<void>;
 }
 
 declare global {
@@ -47,7 +47,7 @@ const stamp = (at: number): string => {
 
 function Computer({ report, machine, source }: { readonly report: MachineRefinement; readonly machine: MachineView | undefined; readonly source: RefinementSource }) {
   const online = machine?.online === true;
-  const name = machine?.name ?? report.machine;
+  const name = machine?.id ?? report.machineKey;
   const heading = (
     <div className="row head">
       <span className="dot" />
@@ -73,10 +73,10 @@ function Computer({ report, machine, source }: { readonly report: MachineRefinem
         // Skill refinement has no sub-workflow step, so the top level is the only one and every link stays on this tab.
         path={[]}
         hrefOf={() => "#refinement"}
-        figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machine: report.machine, workflow })}`}
+        figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machineKey: report.machineKey, workflow })}`}
         header={heading}
         sourceHref={(link) => `${SOURCE_ROOT}${link.path}#L${link.line}`}
-        setLimit={online ? (change) => source.setLimit(report.machine, change) : undefined}
+        setLimit={online ? (change) => source.setLimit(report.machineKey, change) : undefined}
       />
     </section>
   );
@@ -91,11 +91,11 @@ function RefinementTab({ source }: { readonly source: RefinementSource }) {
     const tick = setInterval(() => setState(source.current()), 30_000);
     return () => { stop(); clearInterval(tick); };
   }, [source]);
-  const byMachine = new Map(state.machines.map((machine) => [machine.machine, machine]));
+  const byMachine = new Map(state.machines.map((machine) => [machine.key, machine]));
   if (state.refinements.length === 0) {
     return <p className="empty">No computer has reported its skill refinement workflow yet.</p>;
   }
-  return <>{state.refinements.map((report) => <Computer key={report.machine} report={report} machine={byMachine.get(report.machine)} source={source} />)}</>;
+  return <>{state.refinements.map((report) => <Computer key={report.machineKey} report={report} machine={byMachine.get(report.machineKey)} source={source} />)}</>;
 }
 
 const source = window.skillSyncRefinement;

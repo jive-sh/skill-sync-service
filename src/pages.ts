@@ -115,15 +115,15 @@ document.getElementById("go").onclick = async () => {
 
 /**
  * Approves one machine's sign-in request with the passkey. It may be opened on any computer or phone: the token
- * goes to the daemon that opened the request, never to this page. `machine` is null once the request expired
+ * goes to the daemon that opened the request, never to this page. `machineId`, the ID it signs in as, is null once the request expired
  * or was claimed.
  */
-export const approvePage = (input: { readonly requestId: string; readonly machine: string | null }): Response => input.machine === null
+export const approvePage = (input: { readonly requestId: string; readonly machineId: string | null }): Response => input.machineId === null
   ? shell("Sign-in expired", `<h1>This sign-in has expired</h1><p>Run <code>skill-sync login</code> again on the computer you are signing in.</p>`, "")
   : shell(
     "Sign in a computer",
     `<h1>Sign in to skill sync</h1>
-     <p>Signing in <strong>${escapeHtml(input.machine)}</strong>. Approve only if you just ran <code>skill-sync login</code> on it.</p>
+     <p>Signing in <strong>${escapeHtml(input.machineId)}</strong>. Approve only if you just ran <code>skill-sync login</code> on it.</p>
      <button id="go">Approve with passkey</button><p id="status"></p>`,
     `${CODEC}
 const REQUEST = ${JSON.stringify(input.requestId)};
@@ -268,7 +268,7 @@ const fileList = (files, synced) => el("ul", { class: "files" }, ...files.map((f
       file.hash.slice(0, 8)) : null,
     tone === " differs" ? el("span", { class: "warn small" }, " differs from synced") : null);
 }));
-const nameOf = (machine) => snapshot.names[machine] ?? machine;
+const nameOf = (machine) => snapshot.machineIds[machine] ?? machine;
 /**
  * A synced folder written from its machine's home. Every folder is "<home>/.<agent home>/skills" by
  * construction (".claude…" or ".agents"), so the home is whatever precedes those two segments: no
@@ -278,8 +278,10 @@ const tilde = (path) => {
   const match = /[\\\\/](\\.[^\\\\/]+)[\\\\/]skills$/.exec(path);
   return match ? "~/" + match[1] + "/skills" : path;
 };
-/** The machine being renamed, and what has been typed so far — kept across re-renders from new snapshots. */
+/** The key of the machine being renamed, and what has been typed so far — kept across re-renders from new snapshots. */
 let editing = null, draft = "";
+/** Why the hub refused each machine's last rename, by machine key, from its machineRenameRefused message. */
+const renameRefusals = new Map();
 let socket, snapshot, retry = 1000;
 /**
  * A Discord bot token typed for each machine until it is sent, and the machine whose field has the cursor, so a new
@@ -317,7 +319,7 @@ function renderSkills() {
         const latest = skill.files.reduce((a, b) => (a === undefined || b.editedAt > a.editedAt ? b : a), undefined);
         return details("skill:" + skill.name,
           [el("strong", {}, skill.name), " ", el("span", { class: "muted small" },
-            latest === undefined ? "arriving" : skill.files.length + " file" + (skill.files.length === 1 ? "" : "s") + " · last edited on " + nameOf(latest.updatedBy) + " " + ago(latest.editedAt))],
+            latest === undefined ? "arriving" : skill.files.length + " file" + (skill.files.length === 1 ? "" : "s") + " · last edited on " + nameOf(latest.updatedByKey) + " " + ago(latest.editedAt))],
           fileList(skill.files));
       })));
   return shared;
@@ -338,12 +340,12 @@ function renderMachines(shared) {
         const [text, tone] = folderState(machine, folder);
         const box = el("input", { type: "checkbox", "aria-label": "Sync " + folder.path });
         box.checked = folder.enabled;
-        box.onchange = () => socket?.send(JSON.stringify({ type: "setFolder", machine: machine.machine, path: folder.path, enabled: box.checked }));
+        box.onchange = () => socket?.send(JSON.stringify({ type: "setFolder", machineKey: machine.key, path: folder.path, enabled: box.checked }));
         const synced = folder.skills.filter((skill) => skill.synced);
         const local = folder.skills.filter((skill) => !skill.synced);
         const differ = synced.filter((skill) => skill.local && differsFromShared(skill, shared)).length;
         // One line per folder: its checkbox, where it is, its state and its counts; its skills and files open below it.
-        return el("div", { class: "folder" }, details(machine.machine + "|" + folder.path,
+        return el("div", { class: "folder" }, details(machine.key + "|" + folder.path,
           [box, el("span", { class: "mono", title: folder.path }, tilde(folder.path)), el("span", { class: "state " + tone }, text),
             el("span", { class: "muted small" }, synced.length + " synced · " + local.length + " not synced"),
             differ > 0 ? el("span", { class: "warn small" }, "△ " + differ + " differ" + (differ === 1 ? "s" : "")) : null,
@@ -351,10 +353,10 @@ function renderMachines(shared) {
           folder.enabled ? el("div", { class: "skills" },
             // Synced open, not synced closed: the second is usually the long list. Ticking a skill moves
             // it across once the hub confirms, because both lists are rebuilt from every snapshot.
-            section(machine.machine + "|" + folder.path + "|synced", true,
+            section(machine.key + "|" + folder.path + "|synced", true,
               [el("strong", {}, "Synced"), " ", el("span", { class: "muted small" }, "(" + synced.length + ")")],
               ...synced.map(skillRow)),
-            section(machine.machine + "|" + folder.path + "|local", false,
+            section(machine.key + "|" + folder.path + "|local", false,
               [el("strong", {}, "Not synced"), " ", el("span", { class: "muted small" }, "(" + local.length + ")")],
               ...local.map(skillRow))) : el("p", { class: "empty" }, "Tick the folder to sync its skills.")));
 
@@ -366,7 +368,7 @@ function renderMachines(shared) {
           const sharedFiles = shared.get(skill.name)?.files ?? [];
           const files = skill.local ? skill.files : sharedFiles;
           const reference = skill.local ? new Map(sharedFiles.map((file) => [file.path, file.hash])) : undefined;
-          return el("div", { class: "skill" }, details(machine.machine + "|" + folder.path + "|" + skill.name,
+          return el("div", { class: "skill" }, details(machine.key + "|" + folder.path + "|" + skill.name,
             [skillBox, " ", el("span", { class: "mono" }, skill.name), " ", el("span", { class: "badge " + kind }, label)],
             fileList(files, reference)));
         }
@@ -410,7 +412,7 @@ const stamp = (at) => {
   const day = date.toDateString() === new Date().toDateString() ? "" : date.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + ", ";
   return day + clock + " · " + ago(at);
 };
-const onlineMachines = () => new Set(snapshot.machines.filter((machine) => machine.online).map((machine) => machine.machine));
+const onlineMachines = () => new Set(snapshot.machines.filter((machine) => machine.online).map((machine) => machine.key));
 /** An account by its email or the id its tool gives; one its tool cannot name is its folder, marked unidentified. */
 const accountName = (account) => account.key.kind === "email" ? [account.key.email]
   : account.key.kind === "id" ? [account.key.id]
@@ -457,10 +459,10 @@ function renderAccounts() {
         el("td", { class: "nowrap", title: localHover(account.tool, account.localTotal) }, localText(account.localTotal)),
         el("td", { class: "muted nowrap", title: limitsSource(account) }, account.limits.state === "reading" ? stamp(account.limits.asOf) : ""));
       const machineRows = account.machines.map((reading) => el("tr", {
-        class: "machine-use" + (online.has(reading.machine) ? " online" : ""),
+        class: "machine-use" + (online.has(reading.machineKey) ? " online" : ""),
       },
-        el("td", { class: "nowrap", title: "~/" + reading.usage.home + (online.has(reading.machine) ? " · connected" : " · offline") },
-          el("span", { class: "dot" }), " ", nameOf(reading.machine)),
+        el("td", { class: "nowrap", title: "~/" + reading.usage.home + (online.has(reading.machineKey) ? " · connected" : " · offline") },
+          el("span", { class: "dot" }), " ", nameOf(reading.machineKey)),
         span > 0 ? el("td", { colspan: String(span) }) : null,
         el("td", { class: "nowrap", title: localHover(account.tool, reading.usage.local) }, localText(reading.usage.local)),
         el("td", { class: "muted nowrap" }, stamp(reading.reportedAt))));
@@ -541,7 +543,7 @@ function daemonVersion(version) {
  */
 function discordBotRow(machine) {
   const bot = machine.discordBot;
-  const note = tokenNotes.get(machine.machine);
+  const note = tokenNotes.get(machine.key);
   const status = !machine.online ? [el("span", { class: "muted small" }, "set while the computer is online")]
     : bot === null ? [el("span", { class: "muted small" }, "its daemon is older than 0.25.0 and takes none; it updates itself")]
     : bot.state === "none" ? [el("span", { class: "muted small" }, "none set")]
@@ -549,31 +551,31 @@ function discordBotRow(machine) {
     : [
         el("span", { class: "ok small" }, bot.name),
         el("a", { class: "small", href: inviteLink(bot.applicationId), target: "_blank", rel: "noopener" }, "Add " + bot.name + " to a server"),
-        details("discord-permissions:" + machine.machine, [el("span", { class: "small" }, "Which permissions does the bot need?")],
+        details("discord-permissions:" + machine.key, [el("span", { class: "small" }, "Which permissions does the bot need?")],
           el("p", { class: "small" }, "The bot needs Attach Files for image replies. If the bot is already installed, allow Attach Files in the watched parent channel. Text replies work without it."),
           el("p", { class: "small" }, "When someone settles a conversation after Done, the bot deletes its own thread and the channel message that started it. The bot can read and reply without either permission."),
           el("p", { class: "small" }, "Manage Threads also lets the bot view private threads and delete other threads. Manage Messages lets it delete other people’s messages. If the bot is already installed, grant both only in watched parent channels where you want this cleanup.")),
       ];
-  const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "paste the bot's token", "aria-label": "Discord bot token for " + machine.name });
-  input.value = tokenDrafts.get(machine.machine) ?? "";
+  const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "paste the bot's token", "aria-label": "Discord bot token for " + machine.id });
+  input.value = tokenDrafts.get(machine.key) ?? "";
   input.disabled = !machine.online || bot === null;
-  input.oninput = () => { tokenDrafts.set(machine.machine, input.value); };
-  input.onfocus = () => { tokenFocus = machine.machine; };
-  input.onblur = () => { if (tokenFocus === machine.machine) tokenFocus = null; };
+  input.oninput = () => { tokenDrafts.set(machine.key, input.value); };
+  input.onfocus = () => { tokenFocus = machine.key; };
+  input.onblur = () => { if (tokenFocus === machine.key) tokenFocus = null; };
   const send = () => {
     const token = input.value.trim();
     if (token === "" || socket?.readyState !== WebSocket.OPEN) return;
-    socket.send(JSON.stringify({ type: "setDiscordBotToken", machine: machine.machine, token }));
-    tokenDrafts.delete(machine.machine);
+    socket.send(JSON.stringify({ type: "setDiscordBotToken", machineKey: machine.key, token }));
+    tokenDrafts.delete(machine.key);
     tokenFocus = null;
     const sent = { tone: "muted", text: "sent: its daemon is checking it with Discord" };
-    tokenNotes.set(machine.machine, sent);
+    tokenNotes.set(machine.key, sent);
     // The same bot again changes nothing the snapshot shows, so the note also goes by itself.
-    setTimeout(() => { if (tokenNotes.get(machine.machine) === sent) { tokenNotes.delete(machine.machine); render(); } }, 15000);
+    setTimeout(() => { if (tokenNotes.get(machine.key) === sent) { tokenNotes.delete(machine.key); render(); } }, 15000);
     render();
   };
   input.onkeydown = (event) => { if (event.key === "Enter") send(); };
-  if (tokenFocus === machine.machine) setTimeout(() => input.focus());
+  if (tokenFocus === machine.key) setTimeout(() => input.focus());
   const button = el("button", { class: "rename", onclick: send }, "Set");
   button.disabled = input.disabled;
   return el("div", { class: "row discord" }, el("span", { class: "small" }, "Discord bot"), ...status, input, button,
@@ -582,7 +584,7 @@ function discordBotRow(machine) {
 
 /** A draft belongs to the exact connection displayed when it was entered, even across redraws. */
 function slackBotRow(machine) {
-  const id = machine.machine;
+  const id = machine.key;
   const { slackBot: bot, slackConnection } = machine;
   const disabled = !machine.online || !bot || !slackConnection;
   const note = slackNotes.get(id);
@@ -591,7 +593,7 @@ function slackBotRow(machine) {
   const draft = slackDrafts.get(slackConnection) ?? { botToken: "", userToken: "" };
   const field = (name, label) => {
     const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono",
-      placeholder: label, "aria-label": "Slack " + label + " for " + machine.name });
+      placeholder: label, "aria-label": "Slack " + label + " for " + machine.id });
     input.value = draft[name];
     input.disabled = disabled;
     input.oninput = () => { draft[name] = input.value; slackDrafts.set(slackConnection, draft); };
@@ -607,7 +609,7 @@ function slackBotRow(machine) {
     if (disabled || socket?.readyState !== WebSocket.OPEN) return;
     const botToken = botField.value.trim(), userToken = userField.value.trim();
     if (!botToken || !userToken) { slackNotes.set(id, { tone: "warn", text: "Enter both Slack tokens." }); render(); return; }
-    socket.send(JSON.stringify({ type: "setSlackTokens", machine: id, slackConnection, botToken, userToken }));
+    socket.send(JSON.stringify({ type: "setSlackTokens", machineKey: id, slackConnection, botToken, userToken }));
     draft.botToken = draft.userToken = botField.value = userField.value = "";
     slackDrafts.delete(slackConnection);
     slackFocus = null;
@@ -623,15 +625,20 @@ function slackBotRow(machine) {
     botField, userField, button, note ? el("span", { class: note.tone + " small" }, note.text) : null);
 }
 
-/** The machine's display name with a Rename button, or the input while it is being renamed. */
+/**
+ * The machine's ID with a Rename button, or the input while it is being renamed. A refused rename opens the input again
+ * with what was typed and the reason, until the next try.
+ */
 function machineName(machine) {
-  if (editing !== machine.machine) {
-    return [machine.name,
-      el("button", { class: "rename", onclick: () => { editing = machine.machine; draft = machine.name; render(); } }, "Rename")];
+  const refusal = renameRefusals.get(machine.key);
+  if (editing !== machine.key) {
+    return [machine.id,
+      el("button", { class: "rename", onclick: () => { editing = machine.key; draft = machine.id; render(); } }, "Rename")];
   }
-  const input = el("input", { value: draft, "aria-label": "New name for " + machine.machine });
+  const input = el("input", { value: draft, class: "mono", "aria-label": "New ID for " + machine.id });
   const save = () => {
-    socket?.send(JSON.stringify({ type: "renameMachine", machine: machine.machine, name: input.value }));
+    renameRefusals.delete(machine.key);
+    socket?.send(JSON.stringify({ type: "renameMachine", machineKey: machine.key, id: input.value.trim() }));
     editing = null; render();
   };
   input.oninput = () => { draft = input.value; };
@@ -641,7 +648,8 @@ function machineName(machine) {
   };
   setTimeout(() => { input.focus(); input.setSelectionRange(input.value.length, input.value.length); });
   return [input, el("button", { class: "rename", onclick: save }, "Save"),
-    el("button", { class: "rename", onclick: () => { editing = null; render(); } }, "Cancel")];
+    el("button", { class: "rename", onclick: () => { editing = null; renameRefusals.delete(machine.key); render(); } }, "Cancel"),
+    refusal === undefined ? null : el("span", { class: "warn small" }, " " + refusal)];
 }
 
 function render() {
@@ -659,12 +667,12 @@ const refinementListeners = new Set();
 const refinementChanged = () => { for (const listener of refinementListeners) listener(); };
 /** What the Skill refinement tab (/refinement.js) reads; it holds no connection of its own. */
 window.skillSyncRefinement = {
-  current: () => ({ refinements: [...refinements.values()].sort((a, b) => nameOf(a.machine).localeCompare(nameOf(b.machine))), machines: snapshot?.machines ?? [] }),
+  current: () => ({ refinements: [...refinements.values()].sort((a, b) => nameOf(a.machineKey).localeCompare(nameOf(b.machineKey))), machines: snapshot?.machines ?? [] }),
   subscribe: (listener) => { refinementListeners.add(listener); return () => refinementListeners.delete(listener); },
   setLimit: async (machine, change) => {
     if (socket?.readyState !== WebSocket.OPEN) throw new Error("this page is not connected; it reconnects by itself");
     if (!onlineMachines().has(machine)) throw new Error(nameOf(machine) + " is offline");
-    socket.send(JSON.stringify({ type: "setLimit", machine, workflow: change.workflow, limit: change.limit, value: change.value }));
+    socket.send(JSON.stringify({ type: "setLimit", machineKey: machine, workflow: change.workflow, limit: change.limit, value: change.value }));
   },
 };
 
@@ -694,9 +702,10 @@ function connect() {
   socket.onopen = () => { retry = 1000; const live = document.getElementById("live"); live.textContent = "● live"; live.classList.add("on"); };
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
-    if (message.type === "refinement") { refinements.set(message.machine, message); refinementChanged(); return; }
-    if (message.type === "slackTokensNotDelivered") { slackNotes.set(message.machine, { tone: "warn", text: message.reason }); render(); return; }
-    if (message.type === "discordBotTokenNotDelivered") { tokenNotes.set(message.machine, { tone: "warn", text: message.reason }); render(); return; }
+    if (message.type === "refinement") { refinements.set(message.machineKey, message); refinementChanged(); return; }
+    if (message.type === "slackTokensNotDelivered") { slackNotes.set(message.machineKey, { tone: "warn", text: message.reason }); render(); return; }
+    if (message.type === "discordBotTokenNotDelivered") { tokenNotes.set(message.machineKey, { tone: "warn", text: message.reason }); render(); return; }
+    if (message.type === "machineRenameRefused") { renameRefusals.set(message.machineKey, message.reason); editing = message.machineKey; render(); return; }
     if (message.type !== "snapshot") return;
     if (message.version !== VERSION && reloadAllowed()) { location.reload(); return; }
     const connections = new Set(message.machines.map((m) => m.slackConnection));
@@ -704,13 +713,13 @@ function connect() {
     if (slackFocus && !connections.has(slackFocus.slackConnection)) slackFocus = null;
     // A report from a daemon answers the token sent to it.
     for (const machine of message.machines) {
-      const previous = snapshot?.machines.find((m) => m.machine === machine.machine);
+      const previous = snapshot?.machines.find((m) => m.key === machine.key);
       if (previous?.slackConnection !== machine.slackConnection ||
-          (slackNotes.get(machine.machine)?.tone === "muted" && JSON.stringify(previous?.slackBot) !== JSON.stringify(machine.slackBot))) {
-        slackNotes.delete(machine.machine);
+          (slackNotes.get(machine.key)?.tone === "muted" && JSON.stringify(previous?.slackBot) !== JSON.stringify(machine.slackBot))) {
+        slackNotes.delete(machine.key);
       }
       const before = previous?.discordBot;
-      if (tokenNotes.get(machine.machine)?.tone === "muted" && JSON.stringify(before) !== JSON.stringify(machine.discordBot)) tokenNotes.delete(machine.machine);
+      if (tokenNotes.get(machine.key)?.tone === "muted" && JSON.stringify(before) !== JSON.stringify(machine.discordBot)) tokenNotes.delete(machine.key);
     }
     snapshot = message; render(); refinementChanged();
   };

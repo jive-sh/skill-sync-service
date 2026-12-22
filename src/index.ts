@@ -1,10 +1,11 @@
 import {
   invalidPathReason, isSkillName, skillOf, type FoldersRequest, type FoldersResponse, type ListFilesResponse,
-  type MachineMismatch, type PutFileRequest, MACHINE_HEADER, MACHINE_MISMATCH_STATUS,
+  type PutFileRequest, MACHINE_MISMATCH_STATUS,
 } from "@jive-sh/skill-sync";
 import { loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
 import type { Env } from "./env";
 import { refinementFigures, type SnapshotTable } from "./hub";
+import { authorizeMachine, registerMachineKey } from "./machines";
 import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from "./pages";
 import { prefsFor, SKILL_OF_PATH } from "./prefs";
 import { devSessionCookie, endSession, hasSession, readDeviceToken } from "./session";
@@ -27,7 +28,7 @@ interface FileRow {
   readonly hash: string | null;
   readonly seq: number;
   readonly edited_at: number;
-  readonly updated_by: string;
+  readonly updated_by_id: string;
 }
 
 export default {
@@ -50,7 +51,7 @@ export default {
       if (method === "POST" && path === "/cli/sign-in-requests/claim") return await claimSignInRequest(request, env);
       if (method === "GET" && path === "/approve") {
         const requestId = url.searchParams.get("request") ?? "";
-        return approvePage({ requestId, machine: (await openSignInRequest(env, requestId))?.machine ?? null });
+        return approvePage({ requestId, machineId: (await openSignInRequest(env, requestId))?.machineId ?? null });
       }
       if (method === "POST" && path === "/login/options") return await loginOptions(request, env);
       if (method === "POST" && path === "/login/verify") return await loginVerify(request, env);
@@ -84,22 +85,25 @@ export default {
       }
       if (method === "GET" && path === "/dashboard/refinement-figures") {
         if (!(await hasSession(request, env))) return json({ error: "unauthorized" }, 401);
-        const figures = await refinementFigures(env, url.searchParams.get("machine") ?? "", url.searchParams.get("workflow") ?? "");
+        const figures = await refinementFigures(env, url.searchParams.get("machineKey") ?? "", url.searchParams.get("workflow") ?? "");
         return figures === undefined ? json({ error: "no figures reported for that machine and workflow" }, 404) : json(figures);
       }
 
-      const caller = await authorized(request, env);
+      // Checks the token itself: it is how a token from before machine keys is bound to one, which `authorized` refuses until then.
+      if (method === "POST" && path === "/cli/machine-key") return await registerMachineKey(request, env);
+      const caller = await authorizeMachine(request, env);
       if (caller.kind === "unauthorized") return json({ error: "unauthorized" }, 401);
+      if (caller.kind === "refused") return json({ error: caller.error }, caller.status);
       if (caller.kind === "anotherMachine") return json(caller.refusal, MACHINE_MISMATCH_STATUS);
-      const { machine } = caller;
+      const { machineKey } = caller;
 
-      if (method === "GET" && path === "/daemon") return await toHub(env, request, "daemon", machine);
-      if (method === "POST" && path === "/folders") return await registerFolders(request, env, machine);
+      if (method === "GET" && path === "/daemon") return await toHub(env, request, "daemon", machineKey);
+      if (method === "POST" && path === "/folders") return await registerFolders(request, env, machineKey);
       if (method === "GET" && path === "/files") return await listFiles(url, env);
       if (method === "GET" && path === "/skills") return await listSkills(env);
       if (method === "PUT" && path.startsWith("/skills/")) return await addSkill(path, env);
       if (method === "GET" && path.startsWith("/content/")) return await getContent(path, env);
-      if (method === "PUT" && path === "/files") return await putFile(request, env, machine);
+      if (method === "PUT" && path === "/files") return await putFile(request, env, machineKey);
       if (method === "DELETE" && path === "/cli/token") return await revokeToken(request, env);
       return json({ error: "not found" }, 404);
     } catch (cause) {
@@ -113,49 +117,6 @@ async function isClaimed(env: Env): Promise<boolean> {
   return (row?.n ?? 0) > 0;
 }
 
-type Caller =
-  | { readonly kind: "machine"; readonly machine: string }
-  | { readonly kind: "unauthorized" }
-  /** The token is valid but was issued to another machine than the one the daemon is configured as. */
-  | { readonly kind: "anotherMachine"; readonly refusal: MachineMismatch };
-
-/**
- * The machine a bearer token belongs to. The machine comes from the token's own row, never from the request,
- * so one machine's token cannot speak for another. The daemon names the machine it is configured as in
- * `MACHINE_HEADER`; when that is not the token's machine (a token file copied from another computer) the
- * request is refused and told whose token it is, rather than served as the token's machine, which would let
- * one computer silently overwrite another's folders and readings. Only the local-development token takes the
- * name from the header, since it belongs to no machine.
- */
-async function authorized(request: Request, env: Env): Promise<Caller> {
-  const presented = readDeviceToken(request);
-  if (!presented) return { kind: "unauthorized" };
-  const configured = request.headers.get(MACHINE_HEADER);
-  if (env.DEV_TOKEN && presented === env.DEV_TOKEN) return { kind: "machine", machine: configured ?? "dev" };
-
-  const row = await env.DB.prepare("SELECT token_hash, machine FROM device_tokens WHERE token_hash = ?")
-    .bind(await sha256Hex(presented)).first<{ token_hash: string; machine: string }>();
-  if (row === null) return { kind: "unauthorized" };
-  if (configured !== row.machine) {
-    return {
-      kind: "anotherMachine",
-      refusal: {
-        error: `this token was issued to "${row.machine}", but the request comes from a machine configured as "${configured ?? "(none)"}"`,
-        tokenMachine: row.machine,
-      },
-    };
-  }
-
-  // The dashboard shows last_seen only for a machine whose daemon is offline, and the hub stamps it when
-  // a daemon disconnects; a daemon makes requests every minute or so, so writing each one is pointless.
-  await env.DB.prepare("UPDATE device_tokens SET last_seen = ?1 WHERE token_hash = ?2 AND (last_seen IS NULL OR last_seen < ?1 - ?3)")
-    .bind(Date.now(), row.token_hash, LAST_SEEN_INTERVAL_MS).run();
-  return { kind: "machine", machine: row.machine };
-}
-
-/** How stale a token's last_seen may get while it is in use. */
-const LAST_SEEN_INTERVAL_MS = 5 * 60_000;
-
 /** One hub for the whole service: every machine and dashboard has to meet in the same place. */
 const hub = (env: Env) => env.HUB.get(env.HUB.idFromName("global"));
 
@@ -164,11 +125,11 @@ async function refreshDashboards(env: Env, tables: ReadonlyArray<SnapshotTable>)
   await hub(env).fetch("https://hub/refresh", { method: "POST", body: JSON.stringify({ tables }) });
 }
 
-async function toHub(env: Env, request: Request, kind: "daemon" | "dashboard", machine?: string): Promise<Response> {
+async function toHub(env: Env, request: Request, kind: "daemon" | "dashboard", machineKey?: string): Promise<Response> {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json({ error: "expected a WebSocket" }, 426);
   const headers = new Headers(request.headers);
   headers.set("x-hub-kind", kind);
-  if (machine !== undefined) headers.set("x-hub-machine", machine);
+  if (machineKey !== undefined) headers.set("x-hub-machine-key", machineKey);
   return await hub(env).fetch(new Request("https://hub/connect", { headers }));
 }
 
@@ -187,7 +148,7 @@ async function toHub(env: Env, request: Request, kind: "daemon" | "dashboard", m
  * difference is written: rows no longer reported are deleted, new ones inserted, and a skill whose file
  * list changed updated. A report that changes nothing writes no rows and refreshes no dashboard.
  */
-async function registerFolders(request: Request, env: Env, machine: string): Promise<Response> {
+async function registerFolders(request: Request, env: Env, machineKey: string): Promise<Response> {
   const body = await request.json() as Partial<FoldersRequest>;
   const folders: FoldersRequest["folders"] = (Array.isArray(body.folders) ? body.folders : [])
     .filter((folder) => typeof folder?.path === "string" && Array.isArray(folder.skills));
@@ -195,24 +156,24 @@ async function registerFolders(request: Request, env: Env, machine: string): Pro
   const now = Date.now();
 
   const results = await env.DB.batch([
-    env.DB.prepare("DELETE FROM folders WHERE machine = ? AND path NOT IN (SELECT value FROM json_each(?))")
-      .bind(machine, JSON.stringify(folders.map((folder) => folder.path))),
+    env.DB.prepare("DELETE FROM folders WHERE machine_key = ? AND path NOT IN (SELECT value FROM json_each(?))")
+      .bind(machineKey, JSON.stringify(folders.map((folder) => folder.path))),
     // NOT IN builds the reported list once; a correlated NOT EXISTS walked it again for every row, reading rows × skills.
-    env.DB.prepare(`DELETE FROM skills WHERE machine = ? AND (folder, skill) NOT IN (
+    env.DB.prepare(`DELETE FROM skills WHERE machine_key = ? AND (folder, skill) NOT IN (
                       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`)
-      .bind(machine, JSON.stringify(reported)),
+      .bind(machineKey, JSON.stringify(reported)),
     ...folders.flatMap((folder) => [
-      env.DB.prepare(`INSERT INTO folders (machine, path, enabled, detected_at) VALUES (?, ?, 0, ?)
-                      ON CONFLICT(machine, path) DO NOTHING`).bind(machine, folder.path, now),
-      ...folder.skills.map((skill) => env.DB.prepare(`INSERT INTO skills (machine, folder, skill, files) VALUES (?, ?, ?, ?)
-                                                       ON CONFLICT(machine, folder, skill) DO UPDATE SET files = excluded.files
+      env.DB.prepare(`INSERT INTO folders (machine_key, path, enabled, detected_at) VALUES (?, ?, 0, ?)
+                      ON CONFLICT(machine_key, path) DO NOTHING`).bind(machineKey, folder.path, now),
+      ...folder.skills.map((skill) => env.DB.prepare(`INSERT INTO skills (machine_key, folder, skill, files) VALUES (?, ?, ?, ?)
+                                                       ON CONFLICT(machine_key, folder, skill) DO UPDATE SET files = excluded.files
                                                        WHERE files IS NOT excluded.files`)
-        .bind(machine, folder.path, skill.name, JSON.stringify(skill.files))),
+        .bind(machineKey, folder.path, skill.name, JSON.stringify(skill.files))),
     ]),
   ]);
 
   if (results.some((result) => result.meta.changes > 0)) await refreshDashboards(env, ["folders", "skills"]);
-  const response: FoldersResponse = { folders: await prefsFor(env, machine) };
+  const response: FoldersResponse = { folders: await prefsFor(env, machineKey) };
   return json(response);
 }
 
@@ -220,7 +181,8 @@ async function registerFolders(request: Request, env: Env, machine: string): Pro
 async function listFiles(url: URL, env: Env): Promise<Response> {
   const since = Number(url.searchParams.get("since") ?? 0);
   const { results } = await env.DB
-    .prepare("SELECT path, hash, seq, edited_at, updated_by FROM files WHERE seq > ? ORDER BY seq ASC LIMIT 500")
+    .prepare(`SELECT files.path, files.hash, files.seq, files.edited_at, machines.id AS updated_by_id
+             FROM files JOIN machines ON machines.key = files.updated_by_key WHERE files.seq > ? ORDER BY files.seq ASC LIMIT 500`)
     .bind(Number.isFinite(since) ? since : 0).all<FileRow>();
 
   const rows = results ?? [];
@@ -230,7 +192,7 @@ async function listFiles(url: URL, env: Env): Promise<Response> {
       path: row.path,
       hash: row.hash,
       editedAt: row.edited_at,
-      updatedBy: row.updated_by,
+      updatedBy: row.updated_by_id,
     })),
   };
   return json(body);
@@ -264,7 +226,7 @@ async function getContent(path: string, env: Env): Promise<Response> {
  * Legacy writes use edit times. Conditional writes compare the current hash instead. A refused write
  * returns 409 with the version currently held.
  */
-async function putFile(request: Request, env: Env, machine: string): Promise<Response> {
+async function putFile(request: Request, env: Env, machineKey: string): Promise<Response> {
   // The dashboard still uses the 0.7 client package, whose wire type predates the optional condition.
   const body = await request.json() as Partial<PutFileRequest> & { readonly ifHash?: unknown };
   const { path, editedAt, ifHash } = body;
@@ -295,22 +257,22 @@ async function putFile(request: Request, env: Env, machine: string): Promise<Res
     await env.CONTENT.put(hash, bytes);
   }
 
-  if (ifHash !== undefined) return await putFileIfHash(env, machine, { path, hash, ifHash, editedAt: Math.floor(editedAt) });
+  if (ifHash !== undefined) return await putFileIfHash(env, machineKey, { path, hash, ifHash, editedAt: Math.floor(editedAt) });
 
   // The latest edit wins: the write lands only if it was edited later than the version held, decided in
   // one statement so two machines writing at once cannot both win. The counter lives in the table rather
   // than a separate row for the same reason.
   const result = await env.DB
-    .prepare(`INSERT INTO files (path, hash, seq, updated_at, updated_by, edited_at)
+    .prepare(`INSERT INTO files (path, hash, seq, updated_at, updated_by_key, edited_at)
               VALUES (?, ?, (SELECT IFNULL(MAX(seq), 0) + 1 FROM files), ?, ?, ?)
               ON CONFLICT(path) DO UPDATE SET
                 hash = excluded.hash,
                 seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
                 updated_at = excluded.updated_at,
-                updated_by = excluded.updated_by,
+                updated_by_key = excluded.updated_by_key,
                 edited_at = excluded.edited_at
               WHERE excluded.edited_at > files.edited_at AND excluded.hash IS NOT files.hash`)
-    .bind(path, hash, Date.now(), machine, Math.floor(editedAt)).run();
+    .bind(path, hash, Date.now(), machineKey, Math.floor(editedAt)).run();
 
   if (result.meta.changes === 0) {
     const current = await env.DB.prepare("SELECT hash, edited_at FROM files WHERE path = ?")
@@ -332,28 +294,28 @@ async function putFile(request: Request, env: Env, machine: string): Promise<Res
  * statement so a write landing in between makes this one 409. It takes an edit time later than the version it replaces,
  * so every daemon pulls it.
  */
-async function putFileIfHash(env: Env, machine: string, input: { readonly path: string; readonly hash: string | null; readonly ifHash: string | null; readonly editedAt: number }): Promise<Response> {
+async function putFileIfHash(env: Env, machineKey: string, input: { readonly path: string; readonly hash: string | null; readonly ifHash: string | null; readonly editedAt: number }): Promise<Response> {
   const result = input.ifHash === null
     ? await env.DB
-      .prepare(`INSERT INTO files (path, hash, seq, updated_at, updated_by, edited_at)
+      .prepare(`INSERT INTO files (path, hash, seq, updated_at, updated_by_key, edited_at)
                 VALUES (?1, ?2, (SELECT IFNULL(MAX(seq), 0) + 1 FROM files), ?3, ?4, ?5)
                 ON CONFLICT(path) DO UPDATE SET
                   hash = excluded.hash,
                   seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
                   updated_at = excluded.updated_at,
-                  updated_by = excluded.updated_by,
+                  updated_by_key = excluded.updated_by_key,
                   edited_at = MAX(excluded.edited_at, files.edited_at + 1)
                 WHERE files.hash IS NULL`)
-      .bind(input.path, input.hash, Date.now(), machine, input.editedAt).run()
+      .bind(input.path, input.hash, Date.now(), machineKey, input.editedAt).run()
     : await env.DB
       .prepare(`UPDATE files SET
                   hash = ?1,
                   seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
                   updated_at = ?2,
-                  updated_by = ?3,
+                  updated_by_key = ?3,
                   edited_at = MAX(?4, edited_at + 1)
                 WHERE path = ?5 AND hash = ?6`)
-      .bind(input.hash, Date.now(), machine, input.editedAt, input.path, input.ifHash).run();
+      .bind(input.hash, Date.now(), machineKey, input.editedAt, input.path, input.ifHash).run();
   if (result.meta.changes === 0) {
     const current = await env.DB.prepare("SELECT hash, edited_at FROM files WHERE path = ?")
       .bind(input.path).first<{ hash: string | null; edited_at: number }>();

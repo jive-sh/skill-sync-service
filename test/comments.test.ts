@@ -9,7 +9,7 @@ import { reconcile } from "../src/comments/reconcile";
 import { MAX_WEBHOOK_BYTES, webhook } from "../src/comments/webhooks";
 import { sha256Hex } from "../src/util";
 
-const route = { id: "room", organization: "org", machine: "machine", deviceHash: "a".repeat(64), platform: "slack",
+const route = { id: "room", organization: "org", deviceHash: "a".repeat(64), platform: "slack",
   secret: "test signing key", appId: "APP", tenant: "TEAM", resource: "CHANNEL", botToken: "never-forward" } as const;
 const slack = { type: "event_callback", team_id: "TEAM", api_app_id: "APP", event_id: "event",
   event: { type: "message", channel: "CHANNEL", ts: "120.500", text: "private" } };
@@ -236,14 +236,18 @@ test.each([429, 503])("Discord retries a failed thread lookup (%d) before checkp
   second.frame({ op: 7, d: null });
 });
 
-const device = { kind: "daemon", machine: route.machine, deviceHash: route.deviceHash, connection: "first" } as const;
+const device = { kind: "daemon", machineKey: "K".repeat(43), deviceHash: route.deviceHash, connection: "first" } as const;
 
 test("alternate names and tenant labels cannot give one resource a second recipient", () => {
   const github = { ...route, platform: "github", token: "fixture", tenant: "42", resource: "Owner/Repo" };
   const drive = { ...route, platform: "google-doc", clientId: "id", clientSecret: "secret", refreshToken: "refresh" };
   for (const [original, alias] of [[github, { ...github, resource: "owner/repo" }], [drive, { ...drive, tenant: "OTHER" }]] as const) {
-    expect(routes(JSON.stringify([original, { ...alias, id: "other", machine: "other", organization: "other" }]))).toEqual([]);
+    expect(routes(JSON.stringify([original, { ...alias, id: "other", organization: "other" }]))).toEqual([]);
   }
+});
+
+test("a route written before machine keys, with its machine name, still names its computer by deviceHash", () => {
+  expect(routes(JSON.stringify([{ ...route, machine: "alex" }]))).toEqual([route]);
 });
 
 function outbox(db: Database) {
@@ -258,7 +262,7 @@ function outbox(db: Database) {
   } } };
   const hub = () => new CommentDelivery({ storage, getWebSockets: () => [socket] } as never, {
     COMMENT_SOURCES: JSON.stringify([route]),
-    DB: { prepare: () => ({ bind: (hash: string, machine: string) => ({ first: async () => valid && hash === route.deviceHash && machine === route.machine ? {} : null }) }) },
+    DB: { prepare: () => ({ bind: (hash: string, machineKey: string) => ({ first: async () => valid && hash === route.deviceHash && machineKey === device.machineKey ? {} : null }) }) },
   } as never);
   return { hub, sent, socket, connect: (connection: string) => current = { ...device, connection }, authorize: (allow: boolean) => { valid = allow; } };
 }

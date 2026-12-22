@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { readFileSync } from "node:fs";
+import { migratedDatabase } from "./d1";
 import { dashboardPage } from "../src/pages";
 import { forwardSlackTokens, slackBotFrom, slackTarget } from "../src/slack";
 
 const tokens = { botToken: "xoxb-" + "b".repeat(30), userToken: "xoxp-" + "p".repeat(30) };
-const change = { type: "setSlackTokens", machine: "one", slackConnection: "original", ...tokens } as const;
+const ONE = "1".repeat(43), TWO = "2".repeat(43);
+const change = { type: "setSlackTokens", machineKey: ONE, slackConnection: "original", ...tokens } as const;
 
 test("the dashboard offers separate masked Slack fields and forgets the pair after sending", async () => {
   const page = await dashboardPage("test").text();
@@ -15,7 +15,7 @@ test("the dashboard offers separate masked Slack fields and forgets the pair aft
   const form = page.slice(page.indexOf("function slackBotRow"), page.indexOf("function machineName"));
   expect(form).toContain('type: "password", autocomplete: "off"');
   expect(form).toContain('slackDrafts.get(slackConnection)');
-  expect(form).toContain('machine: id, slackConnection, botToken, userToken');
+  expect(form).toContain('machineKey: id, slackConnection, botToken, userToken');
   expect(form).toContain('slackDrafts.delete(slackConnection)');
   expect(form).not.toContain("localStorage");
   expect(form).not.toContain("sessionStorage");
@@ -33,7 +33,7 @@ test("a Slack report retains only the public identity or a safe reason", () => {
   expect(slackBotFrom({ ...report, teamId: "T".repeat(20000) })).toBeUndefined();
 });
 
-const device = { kind: "daemon", machine: "one", deviceHash: "device", connection: "original", slackBot: { state: "none" } };
+const device = { kind: "daemon", machineKey: ONE, deviceHash: "device", connection: "original", slackBot: { state: "none" } };
 const session = { kind: "dashboard", sessionHash: "session" };
 
 function socket(attachment: object) {
@@ -43,20 +43,20 @@ function socket(attachment: object) {
 
 /** Run the production authorization query against the service schema, entirely in memory. */
 function setup() {
-  const sql = new Database(":memory:");
-  sql.run(readFileSync(new URL("../src/schema.sql", import.meta.url), "utf8"));
+  const sql = migratedDatabase();
   sql.query("INSERT INTO sessions VALUES ('session', 0, ?)").run(Date.now() + 60_000);
-  sql.run("INSERT INTO device_tokens VALUES ('device', 'one', 0, NULL)");
+  sql.query("INSERT INTO machines (key, id, created_at) VALUES (?, 'one', 0), (?, 'two', 0)").run(ONE, TWO);
+  sql.query("INSERT INTO device_tokens (token_hash, machine_key, created_at) VALUES ('device', ?, 0)").run(ONE);
   const db = { prepare: (statement: string) => ({
     bind: (...params: string[]) => ({ first: async () => sql.query(statement).get(...params) }),
   }) };
   const daemon = socket(device);
   const dashboard = socket(session);
   const daemons = [daemon];
-  const ctx = { getWebSockets: (tag: string) => tag === "machine:one" ? daemons : [] };
+  const ctx = { getWebSockets: (tag: string) => tag === `machine:${ONE}` ? daemons : [] };
   return {
     sql, daemon, dashboard, daemons,
-    view: () => slackTarget({ ctx, machine: "one" }),
+    view: () => slackTarget({ ctx, machineKey: ONE }),
     send: (overrides: object = {}) => forwardSlackTokens({
       ctx, db: db as never, dashboard, change: { ...change, ...overrides },
     }),
@@ -70,7 +70,7 @@ test("only the displayed daemon gets the validated pair, without any routing or 
   expect(await hub.send({ userToken: change.botToken })).toContain("xoxp-");
   expect(await hub.send({ botToken: undefined })).toContain("xoxb-");
   expect(await hub.send({ slackConnection: undefined })).toContain("changed");
-  expect(await hub.send({ machine: "two" })).toContain("offline");
+  expect(await hub.send({ machineKey: TWO })).toContain("offline");
   expect(hub.daemon.sent).toEqual([]);
   expect(await hub.send({ slackConnection: hub.view().slackConnection, extra: "ignored" })).toBeUndefined();
   expect(hub.daemon.sent.map((s) => JSON.parse(s))).toEqual([{ type: "setSlackTokens", ...tokens }]);
@@ -100,7 +100,7 @@ test.each([
   { name: "a new session", statement: "UPDATE sessions SET token_hash = 'replacement'" },
   { name: "revocation", statement: "DELETE FROM device_tokens" },
   { name: "another device under the same name", statement: "UPDATE device_tokens SET token_hash = 'replacement'" },
-  { name: "a different machine binding", statement: "UPDATE device_tokens SET machine = 'two'" },
+  { name: "a different machine binding", statement: "UPDATE device_tokens SET machine_key = '2222222222222222222222222222222222222222222'" },
   { name: "a failed lookup", statement: "DROP TABLE sessions" },
 ])("the same open sockets are refused after $name", async ({ statement }) => {
   using hub = setup();
@@ -146,7 +146,7 @@ test("a daemon cannot submit a pair, and old connections without proof cannot se
   hub.dashboard.deserializeAttachment = () => session;
   hub.daemon.deserializeAttachment = () => ({ ...device, deviceHash: undefined });
   expect(await hub.send()).toContain("support");
-  hub.daemon.deserializeAttachment = () => ({ ...device, machine: "two" });
+  hub.daemon.deserializeAttachment = () => ({ ...device, machineKey: TWO });
   expect(await hub.send()).toContain("support");
   expect(hub.daemon.sent).toEqual([]);
 });

@@ -15,7 +15,7 @@ export function recipient(route: Route, sockets: readonly Socket[]) {
   if (live.length !== 1) return;
   const socket = live[0]!;
   const device = socket.deserializeAttachment() as Attachment;
-  if (device.kind !== "daemon" || device.machine !== route.machine || device.deviceHash !== route.deviceHash || !device.connection) return;
+  if (device.kind !== "daemon" || device.deviceHash !== route.deviceHash || !device.connection) return;
   return { socket, device };
 }
 
@@ -49,7 +49,7 @@ export class CommentDelivery {
   async start(device: Device) {
     if (!this.routes.length) return;
     if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + 100);
-    await Promise.allSettled(this.routes.filter(r => r.deviceHash === device.deviceHash && r.machine === device.machine).map(r => this.flush(r)));
+    await Promise.allSettled(this.routes.filter(r => r.deviceHash === device.deviceHash).map(r => this.flush(r)));
   }
 
   async receive(request: Request) {
@@ -84,11 +84,13 @@ export class CommentDelivery {
   }
 
   private async current(route: Route) {
-    const select = () => recipient(route, this.ctx.getWebSockets("machine:" + route.machine));
+    // A route names a device sign-in, which belongs to one machine: its daemon's connections are the only candidates.
+    const select = () => recipient(route, this.ctx.getWebSockets("daemon")
+      .filter(s => (s.deserializeAttachment() as Attachment).kind === "daemon" && (s.deserializeAttachment() as Device).deviceHash === route.deviceHash));
     const before = select();
     if (!before) return;
-    const valid = await this.env.DB.prepare("SELECT 1 FROM device_tokens WHERE token_hash = ? AND machine = ?")
-      .bind(route.deviceHash, route.machine).first();
+    const valid = await this.env.DB.prepare("SELECT 1 FROM device_tokens WHERE token_hash = ? AND machine_key = ?")
+      .bind(route.deviceHash, before.device.machineKey).first();
     const after = select();
     if (valid && before.device.connection === after?.device.connection) return after;
     return;
@@ -113,7 +115,7 @@ export class CommentDelivery {
 
   async acknowledge(device: Device, id: string) {
     for (const route of this.routes) {
-      if (route.machine !== device.machine || route.deviceHash !== device.deviceHash) continue;
+      if (route.deviceHash !== device.deviceHash) continue;
       if ((await this.current(route))?.device.connection !== device.connection) return;
       const result = this.ctx.storage.sql.exec("UPDATE comment_events SET event = NULL, last_activity = ? WHERE id = ? AND scope = ? AND sent_to = ? AND event IS NOT NULL",
         Date.now(), id, scope(route), device.connection);

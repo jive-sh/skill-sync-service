@@ -3,9 +3,10 @@ import { CommentDelivery } from "./comments/delivery";
 import { DurableObject } from "cloudflare:workers";
 import {
   DAEMON_VERSION_HEADER, isDiscordBotToken, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type DiscordBot, type DiscordBotTokenNotDelivered, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon, type ListSkillsResponse,
-  type MachineRefinement, type MachineView, type Refinement, type SkillView, type SlackBot, type SlackTokensNotDelivered, type Snapshot, type SyncedSkill,
+  type MachineRefinement, type MachineRenameRefused, type MachineView, type Refinement, type SkillView, type SlackBot, type SlackTokensNotDelivered, type Snapshot, type SyncedSkill,
 } from "@jive-sh/skill-sync";
 import type { Env } from "./env";
+import { renameMachine } from "./machines";
 import { prefsFor } from "./prefs";
 import { readCookie, readDeviceToken } from "./session";
 import { forwardSlackTokens, slackBotFrom, slackTarget } from "./slack";
@@ -30,7 +31,7 @@ import { sha256Hex } from "./util";
  */
 type DaemonAttachment = {
   readonly kind: "daemon";
-  readonly machine: string;
+  readonly machineKey: string;
   readonly deviceHash: string;
   readonly connection: string;
   readonly version?: string;
@@ -54,15 +55,15 @@ const SESSION_FIRST_REPORT_KEPT_MS = 45 * 24 * 60 * 60 * 1000;
  * rest come from what the hub read last, so a status line changing does not re-read every file.
  */
 const SNAPSHOT_QUERIES = {
-  device_tokens: "SELECT machine, MAX(last_seen) AS last_seen FROM device_tokens GROUP BY machine",
-  folders: "SELECT machine, path, enabled, state, detail, last_activity_at, last_activity FROM folders ORDER BY machine, path",
-  skills: "SELECT machine, folder, skill, files FROM skills ORDER BY skill",
-  files: "SELECT path, hash, updated_by, edited_at FROM files WHERE hash IS NOT NULL ORDER BY path",
-  machines: "SELECT machine, name FROM machines",
+  device_tokens: "SELECT machine_key, MAX(last_seen) AS last_seen FROM device_tokens GROUP BY machine_key",
+  folders: "SELECT machine_key, path, enabled, state, detail, last_activity_at, last_activity FROM folders ORDER BY machine_key, path",
+  skills: "SELECT machine_key, folder, skill, files FROM skills ORDER BY skill",
+  files: "SELECT path, hash, updated_by_key, edited_at FROM files WHERE hash IS NOT NULL ORDER BY path",
+  machines: "SELECT key, id FROM machines",
   // Deleted skills stay in the table so daemons delete their copies, but are no longer on the list.
   synced_skills: "SELECT skill FROM synced_skills WHERE deleted_at IS NULL ORDER BY skill",
-  account_readings: "SELECT machine, usage, reported_at FROM account_readings",
-  session_first_reports: "SELECT tool, session_id, machine FROM session_first_reports",
+  account_readings: "SELECT machine_key, usage, reported_at FROM account_readings",
+  session_first_reports: "SELECT tool, session_id, machine_key FROM session_first_reports",
 } as const;
 export type SnapshotTable = keyof typeof SNAPSHOT_QUERIES;
 const SNAPSHOT_TABLES = Object.keys(SNAPSHOT_QUERIES) as SnapshotTable[];
@@ -71,7 +72,7 @@ const storageKey = (table: SnapshotTable): string => `snapshot:${table}:${SNAPSH
 type TableRows = Record<SnapshotTable, ReadonlyArray<unknown>>;
 
 interface FolderRow {
-  readonly machine: string;
+  readonly machine_key: string;
   readonly path: string;
   readonly enabled: number;
   readonly state: FolderState;
@@ -81,7 +82,7 @@ interface FolderRow {
 }
 
 interface SkillRow {
-  readonly machine: string;
+  readonly machine_key: string;
   readonly folder: string;
   readonly skill: string;
   readonly files: string;
@@ -144,9 +145,9 @@ export class Hub extends DurableObject<Env> {
   /** The synced list with each skill's live file count, SKILL.md word count and latest edit, for `skill-sync list`, from the snapshot's tables. */
   private async listSkills(): Promise<ListSkillsResponse> {
     const { synced_skills: list, files, machines } = await this.tableRows(["synced_skills", "files", "machines"]);
-    const names = new Map((machines as { machine: string; name: string }[]).map((row) => [row.machine, row.name]));
-    const bySkill = new Map<string, { path: string; hash: string; edited_at: number; updated_by: string }[]>();
-    for (const row of files as { path: string; hash: string; updated_by: string; edited_at: number }[]) {
+    const ids = machineIds(machines);
+    const bySkill = new Map<string, { path: string; hash: string; edited_at: number; updated_by_key: string }[]>();
+    for (const row of files as { path: string; hash: string; updated_by_key: string; edited_at: number }[]) {
       bySkill.set(skillOf(row.path), [...(bySkill.get(skillOf(row.path)) ?? []), row]);
     }
     return {
@@ -159,7 +160,7 @@ export class Hub extends DurableObject<Env> {
           files: rows.length,
           words: skillFile === undefined ? null : await this.wordsIn(skillFile.hash),
           editedAt: latest?.edited_at ?? null,
-          editedBy: latest === undefined ? null : names.get(latest.updated_by) ?? latest.updated_by,
+          editedBy: latest === undefined ? null : ids.get(latest.updated_by_key) ?? null,
         };
       })),
     };
@@ -178,7 +179,7 @@ export class Hub extends DurableObject<Env> {
 
   private async accept(request: Request): Promise<Response> {
     const kind = request.headers.get("x-hub-kind");
-    const machine = request.headers.get("x-hub-machine");
+    const machineKey = request.headers.get("x-hub-machine-key");
     // Reported by the daemon itself and only ever displayed, so it is shortened rather than checked.
     const version = request.headers.get(DAEMON_VERSION_HEADER)?.slice(0, 64);
     // A socket can outlive its sign-in. Keep only the lookup hash for the check at Slack delivery.
@@ -186,17 +187,17 @@ export class Hub extends DurableObject<Env> {
     if (!token) return new Response("bad connection", { status: 400 });
     const hash = await sha256Hex(token);
     const attachment: Attachment | undefined = kind === "dashboard" ? { kind: "dashboard", sessionHash: hash }
-      : kind === "daemon" && machine ? { kind: "daemon", machine, deviceHash: hash, connection: crypto.randomUUID(), ...(version ? { version } : {}) }
+      : kind === "daemon" && machineKey ? { kind: "daemon", machineKey, deviceHash: hash, connection: crypto.randomUUID(), ...(version ? { version } : {}) }
       : undefined;
     if (attachment === undefined) return new Response("bad connection", { status: 400 });
 
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
-    this.ctx.acceptWebSocket(server, attachment.kind === "daemon" ? ["daemon", `machine:${attachment.machine}`] : ["dashboard"]);
+    this.ctx.acceptWebSocket(server, attachment.kind === "daemon" ? ["daemon", `machine:${attachment.machineKey}`] : ["dashboard"]);
     server.serializeAttachment(attachment);
 
     if (attachment.kind === "daemon") {
       // Preferences may have changed while this machine was away; it gets them before anything else.
-      send(server, { type: "prefs", folders: await prefsFor(this.env, attachment.machine) });
+      send(server, { type: "prefs", folders: await prefsFor(this.env, attachment.machineKey) });
       this.ctx.waitUntil(this.comments.start(attachment));
       // A machine that just signed in has its first token row now.
       await this.invalidate(["device_tokens"]);
@@ -228,8 +229,8 @@ export class Hub extends DurableObject<Env> {
       : this.env.DB.prepare("DELETE FROM synced_skills WHERE skill = ?").bind(skill)).run();
     await this.invalidate(["synced_skills"]);
     // The list is the same for every machine, so every connected daemon gets it.
-    for (const machine of this.connectedMachines()) {
-      this.toDaemons(machine, { type: "prefs", folders: await prefsFor(this.env, machine) });
+    for (const machineKey of this.connectedMachines()) {
+      this.toDaemons(machineKey, { type: "prefs", folders: await prefsFor(this.env, machineKey) });
     }
     await this.broadcast();
     return true;
@@ -249,9 +250,9 @@ export class Hub extends DurableObject<Env> {
       if (status.type === "usage") {
         const usage = accountsFrom(status.accounts);
         const sent = Array.isArray(status.accounts) ? status.accounts.length : 0;
-        const { firstReportsChanged, newSessions } = await this.saveUsage(attachment.machine, usage);
+        const { firstReportsChanged, newSessions } = await this.saveUsage(attachment.machineKey, usage);
         // What was kept and dropped, so whether a daemon's accounts reach the dashboard shows in the logs.
-        console.log(`usage from ${attachment.machine} (${attachment.version ?? "version unknown"}): ${usage.length} accounts kept, ${sent - usage.length} dropped, `
+        console.log(`usage from the machine with key ${attachment.machineKey} (${attachment.version ?? "version unknown"}): ${usage.length} accounts kept, ${sent - usage.length} dropped, `
           + `${newSessions} sessions not recorded before; ` + usage.map(describeUsage).join(", "));
         await this.invalidate(firstReportsChanged ? ["account_readings", "session_first_reports"] : ["account_readings"]);
         await this.broadcast();
@@ -260,10 +261,10 @@ export class Hub extends DurableObject<Env> {
       if (status.type === "refinement") {
         const refinement = refinementFrom(status.refinement);
         if (refinement === undefined) return;
-        const reported: MachineRefinement = { type: "refinement", machine: attachment.machine, reportedAt: Date.now(), refinement };
-        await this.env.DB.prepare(`INSERT INTO machine_refinements (machine, refinement, reported_at) VALUES (?, ?, ?)
-                                    ON CONFLICT(machine) DO UPDATE SET refinement = excluded.refinement, reported_at = excluded.reported_at`)
-          .bind(attachment.machine, JSON.stringify(refinement), reported.reportedAt).run();
+        const reported: MachineRefinement = { type: "refinement", machineKey: attachment.machineKey, reportedAt: Date.now(), refinement };
+        await this.env.DB.prepare(`INSERT INTO machine_refinements (machine_key, refinement, reported_at) VALUES (?, ?, ?)
+                                    ON CONFLICT(machine_key) DO UPDATE SET refinement = excluded.refinement, reported_at = excluded.reported_at`)
+          .bind(attachment.machineKey, JSON.stringify(refinement), reported.reportedAt).run();
         // Only this machine's part changed, so dashboards get it alone, not a new snapshot.
         for (const ws of this.ctx.getWebSockets("dashboard")) send(ws, reported);
         return;
@@ -287,11 +288,11 @@ export class Hub extends DurableObject<Env> {
         `UPDATE folders SET state = ?, detail = ?,
            last_activity_at = CASE WHEN ? IS NULL THEN last_activity_at ELSE ? END,
            last_activity = COALESCE(?, last_activity)
-         WHERE machine = ? AND path = ?`,
+         WHERE machine_key = ? AND path = ?`,
       ).bind(
         status.state, status.detail ?? null,
         status.activity ?? null, Date.now(), status.activity ?? null,
-        attachment.machine, status.folder,
+        attachment.machineKey, status.folder,
       ).run();
       await this.invalidate(["folders"]);
       await this.broadcast();
@@ -300,25 +301,25 @@ export class Hub extends DurableObject<Env> {
 
     const change = message as DashboardMessage;
     if (change.type === "setFolder") {
-      await this.env.DB.prepare("UPDATE folders SET enabled = ? WHERE machine = ? AND path = ?")
-        .bind(change.enabled ? 1 : 0, change.machine, change.path).run();
+      await this.env.DB.prepare("UPDATE folders SET enabled = ? WHERE machine_key = ? AND path = ?")
+        .bind(change.enabled ? 1 : 0, change.machineKey, change.path).run();
       await this.invalidate(["folders"]);
-      this.toDaemons(change.machine, { type: "prefs", folders: await prefsFor(this.env, change.machine) });
+      this.toDaemons(change.machineKey, { type: "prefs", folders: await prefsFor(this.env, change.machineKey) });
     } else if (change.type === "setSkill") {
       await this.setSkill(change.skill, change.synced);
       return;
     } else if (change.type === "setLimit") {
       // The daemon applies it and reports its limits again, which is what the dashboard then shows.
-      this.toDaemons(change.machine, { type: "setLimit", workflow: change.workflow, limit: change.limit, value: change.value });
+      this.toDaemons(change.machineKey, { type: "setLimit", workflow: change.workflow, limit: change.limit, value: change.value });
       return;
     } else if (change.type === "setSlackTokens") {
-      if (typeof change.machine !== "string" || !change.machine) return;
+      if (typeof change.machineKey !== "string" || !change.machineKey) return;
       const reason = await forwardSlackTokens({ change, dashboard: ws, ctx: this.ctx, db: this.env.DB });
-      if (reason) send(ws, { type: "slackTokensNotDelivered", machine: change.machine, reason } satisfies SlackTokensNotDelivered);
+      if (reason) send(ws, { type: "slackTokensNotDelivered", machineKey: change.machineKey, reason } satisfies SlackTokensNotDelivered);
       return;
     } else if (change.type === "setDiscordBotToken") {
       // Passed straight to the machine's daemon and kept nowhere: not in D1, this object's storage or a log.
-      const daemons = this.ctx.getWebSockets(`machine:${change.machine}`);
+      const daemons = this.ctx.getWebSockets(`machine:${change.machineKey}`);
       const token = typeof change.token === "string" ? change.token.trim() : "";
       const refusal = !isDiscordBotToken(token) ? "that is not a Discord bot token: copy it from the Bot page of the application"
         : daemons.length === 0 ? "the machine is offline, so the token was not sent and nothing kept it: set it again once its daemon is running"
@@ -326,18 +327,18 @@ export class Hub extends DurableObject<Env> {
         : !daemons.some((d) => (d.deserializeAttachment() as DaemonAttachment).discordBot !== undefined) ? "its daemon runs a version before 0.25.0, which takes no Discord bot token: it updates itself within minutes"
         : null;
       if (refusal !== null) {
-        send(ws, { type: "discordBotTokenNotDelivered", machine: change.machine, reason: refusal } satisfies DiscordBotTokenNotDelivered);
+        send(ws, { type: "discordBotTokenNotDelivered", machineKey: change.machineKey, reason: refusal } satisfies DiscordBotTokenNotDelivered);
         return;
       }
-      this.toDaemons(change.machine, { type: "setDiscordBotToken", token });
+      this.toDaemons(change.machineKey, { type: "setDiscordBotToken", token });
       return;
     } else if (change.type === "renameMachine") {
-      // A name is display only, so nothing goes to the daemon; an empty one restores the machine name.
-      const name = change.name.trim().slice(0, 80);
-      await (name === "" || name === change.machine
-        ? this.env.DB.prepare("DELETE FROM machines WHERE machine = ?").bind(change.machine)
-        : this.env.DB.prepare("INSERT INTO machines (machine, name) VALUES (?, ?) ON CONFLICT(machine) DO UPDATE SET name = excluded.name")
-          .bind(change.machine, name)).run();
+      // Everything is stored under the machine's key, so a rename changes `machines` alone, and nothing goes to the daemon.
+      const { refused } = await renameMachine(this.env, { key: change.machineKey, id: typeof change.id === "string" ? change.id.trim() : "" });
+      if (refused !== undefined) {
+        send(ws, { type: "machineRenameRefused", machineKey: change.machineKey, reason: refused } satisfies MachineRenameRefused);
+        return;
+      }
       await this.invalidate(["machines"]);
       await this.broadcast();
       return;
@@ -355,7 +356,7 @@ export class Hub extends DurableObject<Env> {
    * Only sessions not yet recorded are sent to D1: a daemon reports every session of the last 30 days each time a
    * figure changes, and checking each against the table cost a row read per session per report.
    */
-  private async saveUsage(machine: string, usage: ReadonlyArray<AccountUsage>): Promise<{ readonly firstReportsChanged: boolean; readonly newSessions: number }> {
+  private async saveUsage(machineKey: string, usage: ReadonlyArray<AccountUsage>): Promise<{ readonly firstReportsChanged: boolean; readonly newSessions: number }> {
     const now = Date.now();
     const { session_first_reports: recorded } = await this.tableRows(["session_first_reports"]);
     const known = new Set((recorded as { tool: AccountUsage["tool"]; session_id: string }[])
@@ -365,38 +366,38 @@ export class Hub extends DurableObject<Env> {
       : []).filter((session) => !known.has(sessionKey(session)));
     const firstReports = [
       ...(sessions.length === 0 ? [] : [
-        this.env.DB.prepare(`INSERT INTO session_first_reports (tool, session_id, machine, reported_at)
+        this.env.DB.prepare(`INSERT INTO session_first_reports (tool, session_id, machine_key, reported_at)
                               SELECT json_extract(value, '$.tool'), json_extract(value, '$.id'), ?, ? FROM json_each(?) WHERE true
-                              ON CONFLICT(tool, session_id) DO NOTHING`).bind(machine, now, JSON.stringify(sessions)),
+                              ON CONFLICT(tool, session_id) DO NOTHING`).bind(machineKey, now, JSON.stringify(sessions)),
       ]),
       // Past every tool's period, a session counts nowhere, so who reported it first no longer matters.
       this.env.DB.prepare("DELETE FROM session_first_reports WHERE reported_at < ?").bind(now - SESSION_FIRST_REPORT_KEPT_MS),
     ];
     const results = await this.env.DB.batch([
       ...firstReports,
-      this.env.DB.prepare("DELETE FROM account_readings WHERE machine = ? AND home NOT IN (SELECT value FROM json_each(?))")
-        .bind(machine, JSON.stringify(usage.map((account) => account.home))),
+      this.env.DB.prepare("DELETE FROM account_readings WHERE machine_key = ? AND home NOT IN (SELECT value FROM json_each(?))")
+        .bind(machineKey, JSON.stringify(usage.map((account) => account.home))),
       ...usage.map((account) => this.env.DB.prepare(
-        `INSERT INTO account_readings (machine, home, usage, reported_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(machine, home) DO UPDATE SET usage = excluded.usage, reported_at = excluded.reported_at`,
-      ).bind(machine, account.home, JSON.stringify(account), now)),
+        `INSERT INTO account_readings (machine_key, home, usage, reported_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(machine_key, home) DO UPDATE SET usage = excluded.usage, reported_at = excluded.reported_at`,
+      ).bind(machineKey, account.home, JSON.stringify(account), now)),
     ]);
     return { firstReportsChanged: results.slice(0, firstReports.length).some((result) => result.meta.changes > 0), newSessions: sessions.length };
   }
 
   /** Every machine's last refinement report, as dashboards are sent them. */
   private async refinements(): Promise<ReadonlyArray<MachineRefinement>> {
-    const { results } = await this.env.DB.prepare("SELECT machine, refinement, reported_at FROM machine_refinements ORDER BY machine")
-      .all<{ machine: string; refinement: string; reported_at: number }>();
+    const { results } = await this.env.DB.prepare("SELECT machine_key, refinement, reported_at FROM machine_refinements ORDER BY machine_key")
+      .all<{ machine_key: string; refinement: string; reported_at: number }>();
     return results.flatMap((row) => {
       const refinement = refinementFrom(JSON.parse(row.refinement));
-      return refinement === undefined ? [] : [{ type: "refinement" as const, machine: row.machine, reportedAt: row.reported_at, refinement }];
+      return refinement === undefined ? [] : [{ type: "refinement" as const, machineKey: row.machine_key, reportedAt: row.reported_at, refinement }];
     });
   }
 
   private connectedMachines(): Set<string> {
     return new Set(this.ctx.getWebSockets("daemon")
-      .map((ws) => (ws.deserializeAttachment() as DaemonAttachment).machine));
+      .map((ws) => (ws.deserializeAttachment() as DaemonAttachment).machineKey));
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
@@ -421,8 +422,8 @@ export class Hub extends DurableObject<Env> {
     if (attachment.kind === "daemon") {
       this.workflows.disconnected(attachment);
       await this.env.DB.prepare(`UPDATE device_tokens SET last_seen = ?1 WHERE token_hash =
-                                   (SELECT token_hash FROM device_tokens WHERE machine = ?2 ORDER BY last_seen DESC LIMIT 1)`)
-        .bind(Date.now(), attachment.machine).run();
+                                   (SELECT token_hash FROM device_tokens WHERE machine_key = ?2 ORDER BY last_seen DESC LIMIT 1)`)
+        .bind(Date.now(), attachment.machineKey).run();
       await this.invalidate(["device_tokens"]);
     }
     await this.broadcast(ws);
@@ -485,8 +486,8 @@ export class Hub extends DurableObject<Env> {
     return rows as Pick<TableRows, T>;
   }
 
-  private toDaemons(machine: string | undefined, message: HubToDaemon): void {
-    for (const ws of this.ctx.getWebSockets(machine === undefined ? "daemon" : `machine:${machine}`)) send(ws, message);
+  private toDaemons(machineKey: string | undefined, message: HubToDaemon): void {
+    for (const ws of this.ctx.getWebSockets(machineKey === undefined ? "daemon" : `machine:${machineKey}`)) send(ws, message);
   }
 
   /** `closing` is excluded: during its close handler a socket can still be listed. */
@@ -503,60 +504,59 @@ export class Hub extends DurableObject<Env> {
       this.ctx.getWebSockets("daemon")
         .filter((ws) => ws !== closing && ws.readyState === WebSocket.OPEN)
         .map((ws) => ws.deserializeAttachment() as DaemonAttachment)
-        .map((attachment) => [attachment.machine, {
-          ...attachment, ...slackTarget({ ctx: this.ctx, machine: attachment.machine, closing }),
+        .map((attachment) => [attachment.machineKey, {
+          ...attachment, ...slackTarget({ ctx: this.ctx, machineKey: attachment.machineKey, closing }),
         }] as const),
     );
-    const { device_tokens: tokens, folders, skills, files, machines: renamed, synced_skills: list, account_readings: readings, session_first_reports: sessionFirstReports } = await this.tableRows(SNAPSHOT_TABLES);
+    const { device_tokens: tokens, folders, skills, files, machines: machineRows, synced_skills: list, account_readings: readings, session_first_reports: sessionFirstReports } = await this.tableRows(SNAPSHOT_TABLES);
     // Checked again on the way out: a row from a daemon before 0.7.0 holds counts rather than sessions, and is left out.
-    const accountReadings: MachineAccountReading[] = (readings as { machine: string; usage: string; reported_at: number }[])
-      .flatMap((row) => accountsFrom([JSON.parse(row.usage)]).map((usage) => ({ machine: row.machine, reportedAt: row.reported_at, usage })));
-    const firstReports = new Map((sessionFirstReports as { tool: AccountUsage["tool"]; session_id: string; machine: string }[])
-      .map((row) => [sessionKey({ tool: row.tool, id: row.session_id }), row.machine] as const));
+    const accountReadings: MachineAccountReading[] = (readings as { machine_key: string; usage: string; reported_at: number }[])
+      .flatMap((row) => accountsFrom([JSON.parse(row.usage)]).map((usage) => ({ machineKey: row.machine_key, reportedAt: row.reported_at, usage })));
+    const firstReports = new Map((sessionFirstReports as { tool: AccountUsage["tool"]; session_id: string; machine_key: string }[])
+      .map((row) => [sessionKey({ tool: row.tool, id: row.session_id }), row.machine_key] as const));
     const syncedList = (list as { skill: string }[]).map((row) => row.skill);
     const onList = new Set(syncedList);
-    const names = new Map((renamed as { machine: string; name: string }[]).map((row) => [row.machine, row.name]));
+    const ids = machineIds(machineRows);
 
-    const lastSeen = new Map((tokens as { machine: string; last_seen: number | null }[])
-      .map((row) => [row.machine, row.last_seen]));
+    const lastSeen = new Map((tokens as { machine_key: string; last_seen: number | null }[])
+      .map((row) => [row.machine_key, row.last_seen]));
     const folderRows = folders as FolderRow[];
     const skillRows = skills as SkillRow[];
-    const machineNames = [...new Set([
-      ...lastSeen.keys(), ...folderRows.map((row) => row.machine), ...accountReadings.map((row) => row.machine), ...online.keys(),
-    ])].sort();
+    // A machine shows while it has a sign-in, folders or readings; every table references `machines`, so each has an ID.
+    const machineKeys = [...new Set([
+      ...lastSeen.keys(), ...folderRows.map((row) => row.machine_key), ...accountReadings.map((row) => row.machineKey), ...online.keys(),
+    ])].filter((key) => ids.has(key)).sort((a, b) => ids.get(a)!.localeCompare(ids.get(b)!));
 
-    const machines: MachineView[] = machineNames.map((machine) => ({
-      machine,
-      name: names.get(machine) ?? machine,
-      online: online.has(machine),
-      daemonVersion: online.get(machine)?.version ?? null,
-      discordBot: online.get(machine)?.discordBot ?? null,
-      slackBot: online.get(machine)?.slackBot ?? null,
-      slackConnection: online.get(machine)?.slackConnection,
-      lastSeen: lastSeen.get(machine) ?? null,
-      folders: folderRows.filter((row) => row.machine === machine).map((row) => ({
+    const machines: MachineView[] = machineKeys.map((key) => ({
+      key,
+      id: ids.get(key)!,
+      online: online.has(key),
+      daemonVersion: online.get(key)?.version ?? null,
+      discordBot: online.get(key)?.discordBot ?? null,
+      slackBot: online.get(key)?.slackBot ?? null,
+      slackConnection: online.get(key)?.slackConnection,
+      lastSeen: lastSeen.get(key) ?? null,
+      folders: folderRows.filter((row) => row.machine_key === key).map((row) => ({
         path: row.path,
         enabled: row.enabled === 1,
         state: row.state,
         detail: row.detail,
         lastActivityAt: row.last_activity_at,
         lastActivity: row.last_activity,
-        skills: folderSkills(skillRows.filter((skill) => skill.machine === machine && skill.folder === row.path), syncedList, onList),
+        skills: folderSkills(skillRows.filter((skill) => skill.machine_key === key && skill.folder === row.path), syncedList, onList),
       })),
     }));
 
     const synced = new Map<string, SyncedSkill["files"][number][]>();
-    for (const row of files as { path: string; hash: string; updated_by: string; edited_at: number }[]) {
+    for (const row of files as { path: string; hash: string; updated_by_key: string; edited_at: number }[]) {
       const name = skillOf(row.path);
-      synced.set(name, [...(synced.get(name) ?? []), { path: row.path, hash: row.hash, updatedBy: row.updated_by, editedAt: row.edited_at }]);
+      synced.set(name, [...(synced.get(name) ?? []), { path: row.path, hash: row.hash, updatedByKey: row.updated_by_key, editedAt: row.edited_at }]);
     }
-    // Every machine name the page can show — machine headers and "changed by" — mapped once.
-    const everyName = new Set([...machineNames, ...[...synced.values()].flat().map((file) => file.updatedBy)]);
     return {
       type: "snapshot",
       version: this.env.CF_VERSION_METADATA.id,
       publishedVersion: await this.publishedVersion(),
-      names: Object.fromEntries([...everyName].map((machine) => [machine, names.get(machine) ?? machine])),
+      machineIds: Object.fromEntries(ids),
       skills: syncedList.map((name) => ({ name, files: synced.get(name) ?? [] })),
       machines,
       accounts: groupAccounts(accountReadings, firstReports),
@@ -619,12 +619,16 @@ function discordBotFrom(value: unknown): DiscordBot | undefined {
  * One workflow's figures as a machine last reported them: what `WorkflowsDashboard` reads from its `figuresUrl` when that
  * workflow is opened. None when the machine has no report, or its workflow is not running or not of that name.
  */
-export async function refinementFigures(env: Env, machine: string, workflow: string): Promise<object | undefined> {
-  const row = await env.DB.prepare("SELECT refinement FROM machine_refinements WHERE machine = ?").bind(machine).first<{ refinement: string }>();
+export async function refinementFigures(env: Env, machineKey: string, workflow: string): Promise<object | undefined> {
+  const row = await env.DB.prepare("SELECT refinement FROM machine_refinements WHERE machine_key = ?").bind(machineKey).first<{ refinement: string }>();
   if (row === null) return undefined;
   const refinement = refinementFrom(JSON.parse(row.refinement));
   return refinement?.state === "running" && Object.hasOwn(refinement.data.figures, workflow) ? refinement.data.figures[workflow] : undefined;
 }
+
+/** Each machine's ID by its key, from the `machines` snapshot table. */
+const machineIds = (rows: ReadonlyArray<unknown>): Map<string, string> =>
+  new Map((rows as { key: string; id: string }[]).map((row) => [row.key, row.id]));
 
 function send(ws: WebSocket, message: unknown): void {
   try {

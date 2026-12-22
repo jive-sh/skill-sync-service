@@ -1,36 +1,30 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { createSignInRequest } from "../src/sign-in-requests";
 import { WorkflowHub } from "../src/mcp";
+import { renameMachine } from "../src/machines";
 import { sha256Hex } from "../src/util";
+import { d1, migratedDatabase } from "./d1";
 
 const host = "https://skill-sync.example";
 const machine = "computer-1";
-const workflow = "computer-1-inbox";
-const other = "other-inbox";
+const workflow = "computer-1.inbox";
+const other = "other.inbox";
 const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
 const hello = { method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fixture", version: "1" } } };
 
+/** A machine key for an ID in these tests: any 43 base64url characters, derived from the ID so each machine has its own. */
+const keyOf = (id: string) => (id.replace(/[^a-z0-9]/g, "") + "K".repeat(43)).slice(0, 43);
+
 async function setup() {
-  const db = new Database(":memory:");
-  db.exec(await Bun.file(new URL("../src/schema.sql", import.meta.url)).text());
-  const DB = {
-    prepare: (sql: string) => ({
-      bind: (...args: string[]) => ({
-        run: async () => db.query(sql).run(...args),
-        first: async () => db.query(sql).get(...args),
-        all: async () => ({ results: db.query(sql).all(...args) }),
-      }),
-    }),
-  };
+  const db = migratedDatabase();
+  const DB = d1(db);
   const connections: ReturnType<typeof socket>[] = [];
   const ctx = {
     storage: { sql: { exec: (sql: string, ...args: string[]) => { const rows = db.query(sql).all(...args); return { toArray: () => rows }; } } },
-    getWebSockets: (tag: string) => connections.filter(s => tag === "daemon" || tag === "machine:" + s.owner.machine),
+    getWebSockets: (tag: string) => connections.filter(s => tag === "daemon" || tag === "machine:" + s.owner.machineKey),
   };
   const hub = new WorkflowHub(ctx as never, { DB } as never, 100);
-  function socket(name: string, deviceHash: string) {
-    const owner = { kind: "daemon" as const, machine: name, deviceHash, connection: crypto.randomUUID() };
+  function socket(machineKey: string, deviceHash: string) {
+    const owner = { kind: "daemon" as const, machineKey, deviceHash, connection: crypto.randomUUID() };
     const sent: any[] = [];
     const s = {
       owner, readyState: 1, sent,
@@ -39,12 +33,14 @@ async function setup() {
     };
     return s;
   }
-  function connect(name: string, hash = name + "-hash") {
-    db.query("INSERT OR IGNORE INTO device_tokens(token_hash,machine,created_at) VALUES(?,?,0)").run(hash, name);
-    const s = socket(name, hash);
+  /** Signs in the machine `id` (once) and connects its daemon, which advertises `workflows` by name. */
+  function connect(id: string, hash = id + "-hash", workflows = ["Inbox", "Hidden"]) {
+    db.query("INSERT OR IGNORE INTO machines(key,id,created_at) VALUES(?,?,0)").run(keyOf(id), id);
+    db.query("INSERT OR IGNORE INTO device_tokens(token_hash,machine_key,created_at) VALUES(?,?,0)").run(hash, keyOf(id));
+    const s = socket(keyOf(id), hash);
     connections.push(s);
-    hub.receive(s.owner, { type: "workflowCatalog", workflows: ["Inbox", "Hidden"].map(w => ({
-      id: name + "-" + w.toLowerCase(), name: w, description: "private " + w,
+    hub.receive(s.owner, { type: "workflowCatalog", workflows: workflows.map(w => ({
+      workflow: w.toLowerCase().replace(/[^a-z0-9]+/g, "-"), name: w, description: "private " + w,
     })) });
     return s;
   }
@@ -83,6 +79,17 @@ test("only dashboard sessions issue and revoke scoped tokens, which MCP cannot r
   expect((await post(token, hello)).status).toBe(200);
   expect((await admin({ action: "revoke", id })).ok).toBeTrue();
   expect((await post(token, hello)).status).toBe(401);
+  expect(db.query("SELECT COUNT(*) AS n FROM mcp_client_workflows").get()).toEqual({ n: 0 });
+});
+
+test("a client's workflows are stored by machine key and workflow, and shown by machine ID", async () => {
+  const { admin, issue, db } = await setup();
+  const { id } = await issue("read", [workflow, other]);
+  expect(db.query("SELECT machine_key, workflow FROM mcp_client_workflows WHERE client_id=? ORDER BY workflow, machine_key").all(id))
+    .toEqual([{ machine_key: keyOf(machine), workflow: "inbox" }, { machine_key: keyOf("other"), workflow: "inbox" }]);
+  const page = await (await admin()).json() as { workflows: { id: string }[]; clients: { workflows: string[] }[] };
+  expect(page.workflows.map(w => w.id).sort()).toEqual([workflow, "computer-1.hidden", other, "other.hidden"].sort());
+  expect(page.clients[0]!.workflows).toEqual([workflow, other]);
 });
 
 test("tool discovery hides writes and unrelated workflows, malformed and unauthorized calls never reach a device", async () => {
@@ -94,13 +101,14 @@ test("tool discovery hides writes and unrelated workflows, malformed and unautho
   expect(list).not.toContain(other);
   expect(list).not.toContain("Hidden");
   expect((await call(token, "describe", { workflow: other })).isError).toBeTrue();
+  expect((await call(token, "describe", { workflow: "computer-1-inbox" })).isError).toBeTrue();
   expect((await call(token, "list_tasks", { workflow, limit: 101 })).isError).toBeTrue();
   expect((await call(token, "get_task", { workflow, task: "t", machine: "other" })).isError).toBeTrue();
   expect(a.sent.concat(b.sent)).toEqual([]);
 });
 
 const submit = { workflow: other, requestId: "same", event: "example", fields: { x: true } };
-test("exact machine-qualified routing, result ownership, submission scopes and request correlation", async () => {
+test("<machine ID>.<workflow> routes to that machine's daemon by key, which is sent the workflow alone", async () => {
   const { hub, a, b, issue, call } = await setup();
   const { token, id } = await issue("approval", [workflow, other]);
   expect((await call(token, "submit_event", submit)).isError).toBeTrue();
@@ -111,7 +119,7 @@ test("exact machine-qualified routing, result ownership, submission scopes and r
   expect(b.sent).toHaveLength(1);
   const sent = b.sent[0];
   expect(sent).toEqual({
-    type: "workflowRequest", id: expect.any(String), clientId: id, workflow: other, operation: "submitEvent",
+    type: "workflowRequest", id: expect.any(String), clientId: id, workflow: "inbox", operation: "submitEvent",
     args: { event: submit.event, fields: submit.fields, requestId: submit.requestId, approval: "decision" },
   });
   const ack = { type: "workflowResult", id: sent.id, ok: true, value: "done" };
@@ -128,48 +136,53 @@ test("exact machine-qualified routing, result ownership, submission scopes and r
   expect((await again).isError).toBeTrue();
 });
 
-test("refuses duplicate connections, lost replies, revoked credentials and forged workflow advertisements", async () => {
+test("hyphens in machine IDs and workflows cannot collide: each ID names one machine and one workflow", async () => {
+  const { hub, connect, issue, call } = await setup();
+  const alexPr = connect("alex-pr", undefined, ["Watch"]);
+  const alex = connect("alex", undefined, ["PR Watch"]);
+  const { token } = await issue("read", ["alex-pr.watch", "alex.pr-watch"]);
+  const first = call(token, "describe", { workflow: "alex-pr.watch" });
+  const second = call(token, "describe", { workflow: "alex.pr-watch" });
+  await Bun.sleep(10);
+  expect(alexPr.sent.map(m => m.workflow)).toEqual(["watch"]);
+  expect(alex.sent.map(m => m.workflow)).toEqual(["pr-watch"]);
+  hub.receive(alexPr.owner, { type: "workflowResult", id: alexPr.sent[0].id, ok: true, value: "a" });
+  hub.receive(alex.owner, { type: "workflowResult", id: alex.sent[0].id, ok: true, value: "b" });
+  expect(JSON.stringify(await first)).toContain('"a"');
+  expect(JSON.stringify(await second)).toContain('"b"');
+});
+
+test("renaming a machine keeps every client's workflows, now under the new ID, and the old ID stops routing", async () => {
+  const { a, issue, call, DB, db } = await setup();
+  const { token, id } = await issue("read", [workflow]);
+  expect(await renameMachine({ DB } as never, { key: keyOf(machine), id: "panda" })).toEqual({});
+  expect(db.query("SELECT machine_key, workflow FROM mcp_client_workflows WHERE client_id=?").all(id))
+    .toEqual([{ machine_key: keyOf(machine), workflow: "inbox" }]);
+  expect(JSON.stringify(await call(token, "list"))).toContain("panda.inbox");
+  expect((await call(token, "describe", { workflow })).isError).toBeTrue();
+  expect(a.sent).toEqual([]);
+  void call(token, "describe", { workflow: "panda.inbox" });
+  await Bun.sleep(10);
+  expect(a.sent.map(m => m.workflow)).toEqual(["inbox"]);
+});
+
+test("refuses duplicate connections, lost replies, revoked credentials and catalogues whose slugs are not their names", async () => {
   const { hub, a, b, issue, call, connect, db } = await setup();
   const { token } = await issue("read", [workflow, other]);
   expect((await call(token, "describe", { workflow })).isError).toBeTrue();
   expect(a.sent.length).toBe(1);
   const pending = call(token, "get_task", { workflow, task: "t" });
   await Bun.sleep(10);
-  db.query("DELETE FROM device_tokens WHERE machine=?").run(machine);
+  db.query("DELETE FROM device_tokens WHERE machine_key=?").run(keyOf(machine));
   hub.receive(a.owner, { type: "workflowResult", id: a.sent[1].id, ok: true, value: "should not reach user" });
   expect((await pending).isError).toBeTrue();
   expect((await call(token, "describe", { workflow })).isError).toBeTrue();
   expect(a.sent.length).toBe(2);
-  hub.receive(b.owner, { type: "workflowCatalog", workflows: [{ id: workflow, name: "Inbox", description: "forged" }] });
-  expect(JSON.stringify(await call(token, "list"))).not.toContain("forged");
+  hub.receive(b.owner, { type: "workflowCatalog", workflows: [{ workflow: "inbox", name: "Something else", description: "forged" }] });
+  expect(JSON.stringify(await call(token, "list"))).not.toContain(other);
   connect("other");
   expect((await call(token, "describe", { workflow: other })).isError).toBeTrue();
   expect(b.sent).toEqual([]);
-});
-
-test("hyphenated names resolve solely through the catalog and collisions fail closed", async () => {
-  const { hub, a, issue, call, connect } = await setup();
-  const { token } = await issue();
-  const overlapping = connect("computer");
-  hub.receive(overlapping.owner, { type: "workflowCatalog", workflows: [
-    { name: "1 Inbox", id: "computer-1-inbox", description: "ambiguous" },
-  ] });
-  expect((await call(token, "describe", { workflow })).isError).toBeTrue();
-  expect(JSON.stringify(await call(token, "list"))).not.toContain(workflow);
-  expect(a.sent.concat(overlapping.sent)).toEqual([]);
-  hub.disconnected(overlapping.owner);
-  expect(JSON.stringify(await call(token, "list"))).toContain(workflow);
-});
-
-test("rejects invalid new machine names but accepts earlier registered machines for sync only", async () => {
-  const { DB, connect, admin } = await setup();
-  const open = (machine: string) => createSignInRequest(new Request(host, { method: "POST", body: JSON.stringify({ machine }) }),
-    { DB: { ...DB, batch: async () => [] } } as never);
-  for (const name of ["A", "-two", "test--id", "test-", "one/two", "one two"]) expect((await open(name)).status).toBe(400);
-  const old = connect("Legacy");
-  expect((await open("Legacy")).status).toBe(200);
-  expect((await open("m-2")).status).toBe(200);
-  expect(await (await admin()).text()).not.toContain(old.owner.machine);
 });
 
 test("a disconnected request cannot complete on a replacement device or a revoked client", async () => {

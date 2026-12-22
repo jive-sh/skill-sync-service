@@ -3,16 +3,17 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import { SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { formatWorkflowId, isWorkflowSlug, parseWorkflowId, slugOf } from "@jive-sh/skill-sync";
 import type { Env } from "./env";
 import type { Attachment } from "./hub";
-import { machineId } from "./machine-id";
 import { hasSession, randomToken } from "./session";
 import { sha256Hex } from "./util";
 
 type Device = Extract<Attachment, { kind: "daemon" }>;
 const id = z.string().min(1).max(256);
-const workflow = z.string().min(1).max(512).regex(machineId);
-const catalog = z.array(z.object({ id: workflow, name: id, description: z.string() })).max(256);
+/** A workflow as clients name it: `<machine ID>.<workflow slug>` (`parseWorkflowId`). */
+const workflow = z.string().min(3).max(200).refine((value) => parseWorkflowId(value) !== undefined, "Expected <machine ID>.<workflow>");
+const catalog = z.array(z.object({ workflow: z.string().refine(isWorkflowSlug), name: id, description: z.string() })).max(256);
 type Entry = z.infer<typeof catalog>[number];
 const access = z.enum(["read", "approval", "direct"]);
 const edit = z.discriminatedUnion("action", [
@@ -20,8 +21,9 @@ const edit = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("issue"), name: z.string().trim().min(1).max(80), access,
     workflows: z.array(workflow).min(1).max(128) }),
 ]);
-type Grant = { id: string; access: z.infer<typeof access>; bindings: string };
-type Binding = { id: string; machine: string; deviceHash: string };
+type Grant = { id: string; access: z.infer<typeof access> };
+/** A client's workflow, stored by machine key: a rename of the machine changes the ID shown, never the binding. */
+type Binding = { machine_key: string; workflow: string; device_hash: string };
 type Operation = "describe" | "listTasks" | "getTask" | "submitEvent";
 const bytes = new TextEncoder();
 const maxSize = 64 * 1024;
@@ -51,8 +53,7 @@ export class WorkflowHub {
     if (message.type === "workflowCatalog") {
       const parsed = catalog.safeParse("workflows" in message && bytes.encode(JSON.stringify(message)).length <= maxSize ? message.workflows : undefined);
       const entries = parsed.success ? parsed.data : [];
-      const valid = machineId.test(device.machine) && new Set(entries.map(e => e.id)).size === entries.length &&
-        entries.every(e => e.id === device.machine + "-" + e.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""));
+      const valid = new Set(entries.map(e => e.workflow)).size === entries.length && entries.every(e => e.workflow === slugOf(e.name));
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO workflow_catalogs VALUES(?,?)", device.connection,
         valid ? JSON.stringify(entries) : "[]");
       return true;
@@ -73,7 +74,7 @@ export class WorkflowHub {
 
   private online() {
     const machines = Map.groupBy(this.ctx.getWebSockets("daemon").filter(ws => ws.readyState === 1),
-      ws => (ws.deserializeAttachment() as Device).machine);
+      ws => (ws.deserializeAttachment() as Device).machineKey);
     return [...machines.values()].flatMap(sockets => {
       if (sockets.length !== 1) return [];
       const socket = sockets[0]!;
@@ -87,17 +88,22 @@ export class WorkflowHub {
   /** Recheck device sign-ins even for authenticated WebSockets, which can outlive logout. */
   private async routes(grant?: Grant) {
     // Check the grant here too: a client may have been revoked while its HTTP body was arriving.
-    const { results } = await this.env.DB.prepare(
-      "SELECT machine, token_hash FROM device_tokens WHERE ?1 IS NULL OR EXISTS(SELECT 1 FROM mcp_clients WHERE id=?1)",
-    ).bind(grant?.id ?? null).all<{ machine: string; token_hash: string }>();
-    const bindings: Binding[] | undefined = grant && JSON.parse(grant.bindings);
-    const live = this.online().filter(({ device }) =>
-      results.some(d => d.machine === device.machine && d.token_hash === device.deviceHash));
-    // "one-two" / "three" and "one" / "two-three" would both advertise "one-two-three".
-    // Only an exact, unique catalogue binding can receive a request. Never split an id to reconstruct its owner.
-    return [...Map.groupBy(live, r => r.entry.id).values()].flatMap(routes => routes.length === 1 ? routes : [])
-      .filter(({ device, entry }) => !bindings ||
-        bindings.some(b => b.id === entry.id && b.machine === device.machine && b.deviceHash === device.deviceHash));
+    const [signedIn, bound] = await this.env.DB.batch([
+      this.env.DB.prepare(`SELECT d.machine_key, d.token_hash, m.id AS machine_id FROM device_tokens d JOIN machines m ON m.key = d.machine_key
+                           WHERE ?1 IS NULL OR EXISTS(SELECT 1 FROM mcp_clients WHERE id=?1)`).bind(grant?.id ?? null),
+      this.env.DB.prepare("SELECT machine_key, workflow, device_hash FROM mcp_client_workflows WHERE client_id=?").bind(grant?.id ?? null),
+    ]);
+    const tokens = (signedIn?.results ?? []) as { machine_key: string; token_hash: string; machine_id: string }[];
+    const bindings = grant && (bound?.results ?? []) as Binding[];
+    // A machine has one connection here (`online`) and a catalogue names each workflow once, so the key and slug pick one
+    // daemon; the ID shown is the machine's ID now, looked up by key, so a rename never moves a request elsewhere.
+    return this.online().flatMap(({ socket, device, entry }) => {
+      const token = tokens.find(d => d.machine_key === device.machineKey && d.token_hash === device.deviceHash);
+      if (token === undefined) return [];
+      if (bindings && !bindings.some(b => b.machine_key === device.machineKey && b.workflow === entry.workflow && b.device_hash === device.deviceHash)) return [];
+      const view = { id: formatWorkflowId({ machineId: token.machine_id, workflow: entry.workflow }), name: entry.name, description: entry.description };
+      return [{ socket, device, entry, view }];
+    });
   }
 
   async dashboard(request: Request) {
@@ -105,10 +111,16 @@ export class WorkflowHub {
     if (!(await hasSession(request, this.env))) return envelope({ error: "Sign in again" }, 401);
     const db = this.env.DB;
     if (request.method === "GET") {
-      const { results } = await db.prepare("SELECT id,name,access,bindings,created_at FROM mcp_clients ORDER BY created_at DESC").bind().all<Grant & { name: string; created_at: number }>();
+      const [clients, bound] = await db.batch([
+        db.prepare("SELECT id,name,access,created_at FROM mcp_clients ORDER BY created_at DESC"),
+        db.prepare("SELECT w.client_id, m.id AS machine_id, w.workflow FROM mcp_client_workflows w JOIN machines m ON m.key = w.machine_key ORDER BY m.id, w.workflow"),
+      ]);
+      const workflowsOf = Map.groupBy((bound?.results ?? []) as { client_id: string; machine_id: string; workflow: string }[], row => row.client_id);
       return envelope({
-        workflows: (await this.routes()).map(r => r.entry),
-        clients: results.map(({ bindings, ...client }) => ({ ...client, workflows: (JSON.parse(bindings) as Binding[]).map(b => b.id) })),
+        workflows: (await this.routes()).map(r => r.view),
+        clients: ((clients?.results ?? []) as (Grant & { name: string; created_at: number })[]).map(client => ({
+          ...client, workflows: (workflowsOf.get(client.id) ?? []).map(row => formatWorkflowId({ machineId: row.machine_id, workflow: row.workflow })),
+        })),
       });
     }
     if (request.method !== "POST" || request.headers.get("content-type")?.split(";")[0] !== "application/json") return envelope({ error: "Expected JSON" }, 400);
@@ -123,25 +135,31 @@ export class WorkflowHub {
     const routes = await this.routes();
     const bindings: Binding[] = [];
     for (const selected of new Set(data.workflows)) {
-      const target = routes.find(r => r.entry.id === selected);
+      // The ID a person picked names the machine by its ID; what is stored is the key it resolves to now.
+      const target = routes.find(r => r.view.id === selected);
       if (!target) return envelope({ error: "A selected workflow is unavailable. Refresh the page." }, 400);
-      bindings.push({ id: selected, machine: target.device.machine, deviceHash: target.device.deviceHash });
+      bindings.push({ machine_key: target.device.machineKey, workflow: target.entry.workflow, device_hash: target.device.deviceHash });
     }
     const token = "ssmcp_" + randomToken();
     const clientId = crypto.randomUUID();
-    await db.prepare("INSERT INTO mcp_clients(id,token_hash,name,access,bindings,created_at) VALUES(?,?,?,?,?,?)")
-      .bind(clientId, await sha256Hex(token), data.name, data.access, JSON.stringify(bindings), Date.now()).run();
+    await db.batch([
+      db.prepare("INSERT INTO mcp_clients(id,token_hash,name,access,created_at) VALUES(?,?,?,?,?)")
+        .bind(clientId, await sha256Hex(token), data.name, data.access, Date.now()),
+      ...bindings.map(b => db.prepare("INSERT INTO mcp_client_workflows(client_id,machine_key,workflow,device_hash) VALUES(?,?,?,?)")
+        .bind(clientId, b.machine_key, b.workflow, b.device_hash)),
+    ]);
     return envelope({ id: clientId, token }, 201);
   }
 
   private async call(grant: Grant, operation: Operation, input: { workflow: string } & Record<string, unknown>): Promise<Result> {
     const { workflow, ...args } = input;
-    const target = (await this.routes(grant)).find(r => r.entry.id === workflow);
+    const target = (await this.routes(grant)).find(r => r.view.id === workflow);
     if (!target) return failed(unavailable);
     const direct = operation === "submitEvent" && grant.access === "direct";
     if (operation === "submitEvent" && !direct && (grant.access !== "approval" || !args.approval)) return failed("Approval required.");
     const request = crypto.randomUUID();
-    const message = JSON.stringify({ type: "workflowRequest", id: request, workflow, operation, args, clientId: grant.id, ...(direct && { direct }) });
+    // The daemon was chosen by its key; it is sent the slug alone.
+    const message = JSON.stringify({ type: "workflowRequest", id: request, workflow: target.entry.workflow, operation, args, clientId: grant.id, ...(direct && { direct }) });
     if (bytes.encode(message).length > maxSize) return failed("Workflow request too large.");
     if (this.pending.size >= 128) return failed("Busy. Please retry later.");
     const connection = target.device.connection;
@@ -156,7 +174,7 @@ export class WorkflowHub {
       try { target.socket.send(message); } catch { finish(failed(interrupted)); }
     });
     // Never release a pending response to a revoked client or from a retired device.
-    if (!(await this.routes(grant)).some(r => r.device.connection === connection && r.entry.id === workflow)) {
+    if (!(await this.routes(grant)).some(r => r.device.connection === connection && r.entry.workflow === target.entry.workflow)) {
       return failed(interrupted);
     }
     return result;
@@ -166,7 +184,7 @@ export class WorkflowHub {
     const origin = request.headers.get("origin");
     if (origin !== null && origin !== new URL(request.url).origin) return new Response(null, { status: 403 });
     const bearer = /^Bearer (ssmcp_[0-9a-f]{64})$/i.exec(request.headers.get("authorization") ?? "");
-    const grant = bearer && await this.env.DB.prepare("SELECT id,access,bindings FROM mcp_clients WHERE token_hash=?")
+    const grant = bearer && await this.env.DB.prepare("SELECT id,access FROM mcp_clients WHERE token_hash=?")
       .bind(await sha256Hex(bearer[1]!)).first<Grant>();
     if (!grant) return new Response(null, { status: 401, headers: { "www-authenticate": 'Bearer realm="skill-sync"' } });
     if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
@@ -181,7 +199,7 @@ export class WorkflowHub {
     server.registerTool("workflows_list", {
       description: "List available workflows. Use each exact machine-qualified id as workflow.", annotations: read, inputSchema: z.strictObject({}),
     }, async () => {
-      try { return asToolResult(success((await this.routes(grant)).map(r => r.entry))); }
+      try { return asToolResult(success((await this.routes(grant)).map(r => r.view))); }
       catch { return asToolResult(failed(unavailable)); }
     });
     server.registerTool("workflows_describe", {

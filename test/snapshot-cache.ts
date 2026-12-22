@@ -14,11 +14,11 @@ const state = join(service, ".e2e/snapshot-cache-state");
 const home = join(service, ".test-home");
 const port = 8797;
 const endpoint = `http://localhost:${port}`;
-const headers = { authorization: "Bearer devtok", "x-skill-sync-machine": "cache-test", "content-type": "application/json" };
+const headers = { authorization: "Bearer devtok", "x-skill-sync-machine-key": "c".repeat(43), "content-type": "application/json" };
 
 rmSync(state, { recursive: true, force: true });
 mkdirSync(home, { recursive: true });
-await Bun.spawn(["bunx", "wrangler", "d1", "execute", "jive-skill-sync-db", "--local", "--persist-to", state, "--file", "src/schema.sql"],
+await Bun.spawn(["bunx", "wrangler", "d1", "migrations", "apply", "jive-skill-sync-db", "--local", "--persist-to", state],
   { cwd: service, env: { ...process.env, HOME: home }, stdout: "ignore", stderr: "ignore" }).exited;
 
 /** Everything the running Wrangler has logged, appended as it arrives. */
@@ -146,7 +146,7 @@ test("skill-sync list is answered from the hub's cache, and a file write is seen
   });
   expect(put.status).toBe(200);
   const after = (await list()).skills[0];
-  expect(after).toEqual({ name: "cached-list", files: 1, editedAt: 1_000, editedBy: "cache-test" } as never);
+  expect(after).toEqual({ name: "cached-list", files: 1, editedAt: 1_000, editedBy: "dev-" + new Bun.CryptoHasher("sha256").update(headers["x-skill-sync-machine-key"]).digest("hex").slice(0, 12) } as never);
 }, 30_000);
 
 test("a hub that lost its memory takes the tables no write changed from its storage, not from D1", async () => {

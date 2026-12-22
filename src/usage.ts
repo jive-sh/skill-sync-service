@@ -144,7 +144,7 @@ export function groupAccounts(readings: ReadonlyArray<MachineAccountReading>, fi
     groups.set(id, group);
   }
   return [...groups.values()].map(({ key, readings: group }): AccountView => {
-    const machines = countSessionsOnce(group, firstReports).sort((a, b) => a.machine.localeCompare(b.machine));
+    const machines = countSessionsOnce(group, firstReports).sort((a, b) => a.machineKey.localeCompare(b.machineKey));
     const freshest = group.reduce(fresher);
     return {
       tool: freshest.usage.tool,
@@ -157,14 +157,14 @@ export function groupAccounts(readings: ReadonlyArray<MachineAccountReading>, fi
   }).sort((a, b) => a.tool.localeCompare(b.tool) || keyText(a.key).localeCompare(keyText(b.key)));
 }
 
-function accountKey({ machine, usage }: MachineAccountReading): AccountKey {
+function accountKey({ machineKey, usage }: MachineAccountReading): AccountKey {
   if (usage.identity !== null && usage.identity.email !== "") return { kind: "email", email: usage.identity.email };
   if (usage.identity !== null && usage.identity.id !== "") return { kind: "id", id: usage.identity.id };
-  return { kind: "unidentified", machine, home: usage.home };
+  return { kind: "unidentified", machineKey, home: usage.home };
 }
 
 const keyText = (key: AccountKey): string =>
-  key.kind === "email" ? key.email : key.kind === "id" ? key.id : `${key.home} ${key.machine}`;
+  key.kind === "email" ? key.email : key.kind === "id" ? key.id : `${key.home} ${key.machineKey}`;
 
 /** Whose limits to show: a reading beats none, the later reading wins, and without readings the latest report. */
 function fresher(a: MachineAccountReading, b: MachineAccountReading): MachineAccountReading {
@@ -183,21 +183,21 @@ function fresher(a: MachineAccountReading, b: MachineAccountReading): MachineAcc
  * cumulative.
  */
 function countSessionsOnce(group: ReadonlyArray<MachineAccountReading>, firstReports: FirstReports): MachineAccountView[] {
-  const owners = new Map<string, { readonly machine: string; readonly lastActiveAt: number }>();
-  for (const { machine, usage } of group) {
+  const owners = new Map<string, { readonly machineKey: string; readonly lastActiveAt: number }>();
+  for (const { machineKey, usage } of group) {
     if (usage.local.state !== "spend" && usage.local.state !== "tokens") continue;
     for (const session of usage.local.sessions) {
       const key = sessionKey({ tool: usage.tool, id: session.id });
       const held = owners.get(key);
       const wins = held === undefined || session.lastActiveAt > held.lastActiveAt
-        || (session.lastActiveAt === held.lastActiveAt && firstReports.get(key) === machine);
-      if (wins) owners.set(key, { machine, lastActiveAt: session.lastActiveAt });
+        || (session.lastActiveAt === held.lastActiveAt && firstReports.get(key) === machineKey);
+      if (wins) owners.set(key, { machineKey, lastActiveAt: session.lastActiveAt });
     }
   }
-  return group.map(({ machine, reportedAt, usage }) => {
+  return group.map(({ machineKey, reportedAt, usage }) => {
     const { local } = usage;
-    if (local.state !== "spend" && local.state !== "tokens") return { machine, reportedAt, usage: { ...usage, local } };
-    const counted = local.sessions.filter((session) => owners.get(sessionKey({ tool: usage.tool, id: session.id }))?.machine === machine);
+    if (local.state !== "spend" && local.state !== "tokens") return { machineKey, reportedAt, usage: { ...usage, local } };
+    const counted = local.sessions.filter((session) => owners.get(sessionKey({ tool: usage.tool, id: session.id }))?.machineKey === machineKey);
     const amount = counted.reduce((sum, session) => sum + session.amount, 0);
     const total: LocalUseTotal = local.state === "tokens"
       ? { state: "tokens", periodDays: local.periodDays, count: amount, sessions: counted.length }
@@ -211,7 +211,7 @@ function countSessionsOnce(group: ReadonlyArray<MachineAccountReading>, firstRep
         partial: local.partial,
         provider: local.provider,
       };
-    return { machine, reportedAt, usage: { ...usage, local: total } };
+    return { machineKey, reportedAt, usage: { ...usage, local: total } };
   });
 }
 

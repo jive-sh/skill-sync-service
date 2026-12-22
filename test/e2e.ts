@@ -1,7 +1,7 @@
 /**
  * End-to-end check of skill-sync against a local copy of this service, using the daemon's real sync code.
  *
- *   bunx wrangler d1 execute jive-skill-sync-db --local --persist-to .e2e/state --file src/schema.sql
+ *   bunx wrangler d1 migrations apply jive-skill-sync-db --local --persist-to .e2e/state
  *   bunx wrangler dev --port 8799 --local --persist-to .e2e/state --var DEV_TOKEN:devtok
  *   bun test/e2e.ts
  *
@@ -12,11 +12,12 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { generateKeyPairSync, sign } from "node:crypto";
 
 const SS = join(import.meta.dir, "../../skill-sync/src/internal");
 const { syncOnce } = await import(`${SS}/sync.ts`);
 const { localSkills } = await import(`${SS}/folders.ts`);
-const { DAEMON_VERSION_HEADER } = await import(`${SS}/wire.ts`);
+const { DAEMON_VERSION_HEADER, MACHINE_KEY_HEADER } = await import(`${SS}/wire.ts`);
 
 const E = "http://localhost:8799";
 const T = "devtok";
@@ -26,8 +27,17 @@ const folders = { A: `${root}/a/skills`, B: `${root}/b/skills` } as const;
 type Machine = keyof typeof folders;
 for (const folder of Object.values(folders)) mkdirSync(folder, { recursive: true });
 
-const cfg = (machine: Machine) => ({ endpoint: E, token: T, machine, exclude: [] as string[] });
-const headers = (machine: string) => ({ authorization: `Bearer ${T}`, "x-skill-sync-machine": machine, "content-type": "application/json" });
+/** D signs in for real, so it holds a real Ed25519 key; every other machine is named by a made-up key, which DEV_TOKEN accepts. */
+const signedIn = (() => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  return { key: publicKey.export({ format: "jwk" }).x!, sign: (message: string) => sign(null, Buffer.from(message), privateKey).toString("base64url") };
+})();
+const key = (machine: string) => machine === "D" ? signedIn.key : machine.repeat(43);
+/** The ID the service gives a machine DEV_TOKEN brings in. */
+const idOf = async (machine: string) => "dev-" + (await sha256(key(machine))).slice(0, 12);
+
+const cfg =(machine: Machine) => ({ endpoint: E, token: T, machineKey: key(machine), exclude: [] as string[] });
+const headers = (machine: string) => ({ authorization: `Bearer ${T}`, [MACHINE_KEY_HEADER]: key(machine), "content-type": "application/json" });
 const states = { A: { cursor: 0, known: {} }, B: { cursor: 0, known: {} } } as Record<Machine, { cursor: number; known: Record<string, string> }>;
 let failed = 0;
 const check = (label: string, ok: boolean, detail?: unknown) => {
@@ -86,7 +96,7 @@ const firstPrefs = await (await fetch(`${E}/folders`, {
 check("a folder seen for the first time starts unticked", firstPrefs.folders.length === 0, firstPrefs);
 await fetch(`${E}/folders`, { method: "POST", headers: headers("B"), body: JSON.stringify({ folders: [{ path: folders.B, skills: [] }] }) });
 for (const machine of ["A", "B"] as const) {
-  dashboard.send(JSON.stringify({ type: "setFolder", machine, path: folders[machine], enabled: true }));
+  dashboard.send(JSON.stringify({ type: "setFolder", machineKey: key(machine), path: folders[machine], enabled: true }));
 }
 await Bun.sleep(500);
 
@@ -170,7 +180,7 @@ await tick("bar", true);
 await tick("baz", true);
 const listed = (await (await fetch(`${E}/skills`, { headers: headers("A") })).json()).skills;
 check("GET /skills lists exactly the ticked skills", JSON.stringify(listed.map((s: any) => s.name)) === '["bar","baz"]', listed);
-check("a listed skill reports its files and latest edit", listed[0].files === 1 && listed[0].editedAt === t0 + 60_000 && listed[0].editedBy === "A", listed[0]);
+check("a listed skill reports its files and latest edit", listed[0].files === 1 && listed[0].editedAt === t0 + 60_000 && listed[0].editedBy === await idOf("A"), listed[0]);
 check("a listed skill reports the words in its SKILL.md as the server holds it", listed[0].words === 2, listed[0]);
 check("a skill ticked before any push has no files yet", listed[1].files === 0 && listed[1].editedAt === null && listed[1].words === null, listed[1]);
 check("GET /skills needs a token", (await fetch(`${E}/skills`)).status === 401);
@@ -190,7 +200,7 @@ const daemon = async (machine: string, version?: string) => {
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   return ws;
 };
-const machineView = (machine: string) => snapshots.at(-1).machines.find((m: any) => m.machine === machine);
+const machineView = (machine: string) => snapshots.at(-1).machines.find((m: any) => m.key === key(machine));
 const daemonA = await daemon("A", "0.0.1");
 const daemonB = await daemon("B");
 await Bun.sleep(500);
@@ -248,14 +258,14 @@ daemonA.send(JSON.stringify({ type: "usage", accounts: [
   { tool: "gemini", home: ".gemini", identity: null, limits: { state: "none", reason: "" }, local: { state: "none" } },
 ] }));
 await Bun.sleep(500);
-const sentByA = () => accounts().flatMap((a) => a.machines).filter((m: any) => m.machine === "A").map((m: any) => m.usage);
+const sentByA = () => accounts().flatMap((a) => a.machines).filter((m: any) => m.machineKey === key("A")).map((m: any) => m.usage);
 check("a daemon's accounts are kept, malformed and old-shape entries dropped",
   Bun.deepEquals(sentByA().map((usage: any) => usage.home).sort(), [bedrock, fromCli, unknownCodex, codexSaved, grokSpend].map((usage) => usage.home).sort()), sentByA());
 check("a machine's sessions are added up for it", Bun.deepEquals(sentByA().find((usage: any) => usage.home === ".claude-work")?.local,
   { state: "spend", asOf: t0, periodDays: 30, spent: { amountMinor: 874_880_000, currency: "USD", exponent: 6 }, sessions: 2, partial: false, provider: null }), sentByA());
 check("an account its tool names is keyed by email", account("claude", "email", "work@example.com")?.machines.length === 1, accounts());
 check("an account its tool cannot name is one folder on one machine, unidentified",
-  account("grok", "unidentified", ".grok")?.key.machine === "A" && account("claude", "unidentified", ".claude-bedrock")?.tool === "claude", accounts());
+  account("grok", "unidentified", ".grok")?.key.machineKey === key("A") && account("claude", "unidentified", ".claude-bedrock")?.tool === "claude", accounts());
 
 // The same account on machine B, read later and in another folder: one entry, B's newer limits, both machines' use added.
 const fromCliOnB = {
@@ -275,11 +285,11 @@ daemonB.send(JSON.stringify({ type: "usage", accounts: [fromCliOnB, unreadableOn
 daemonA.send(JSON.stringify({ type: "usage", accounts: [fromCli, bedrock, unknownCodex, codexSaved, grokSpend, tokensOnA] }));
 await Bun.sleep(500);
 const work = account("claude", "email", "work@example.com");
-check("the same email on two machines is one account, listing both", Bun.deepEquals(work?.machines.map((m: any) => m.machine), ["A", "B"]), work);
+check("the same email on two machines is one account, listing both", Bun.deepEquals(work?.machines.map((m: any) => m.machineKey), [key("A"), key("B")]), work);
 check("its limits are the freshest reading", work?.limits.asOf === t0 + 60_000 && work?.limits.windows[0].usedPercent === 60, work?.limits);
 check("its local use counts each session once across machines", work?.localTotal.state === "spend" && work?.localTotal.spent.amountMinor === 800_000_000 + 90_000_000 + 125_120_000
   && work?.localTotal.sessions === 3 && work?.localTotal.partial === false, work?.localTotal);
-const workOn = (machine: string) => work?.machines.find((m: any) => m.machine === machine)?.usage.local;
+const workOn = (machine: string) => work?.machines.find((m: any) => m.machineKey === key(machine))?.usage.local;
 check("a copied session counts on the machine that reported it first", workOn("A")?.spent.amountMinor === 800_000_000 && workOn("A")?.sessions === 1, workOn("A"));
 check("a resumed session counts on the machine where it was last active", workOn("B")?.spent.amountMinor === 90_000_000 + 125_120_000 && workOn("B")?.sessions === 2, workOn("B"));
 const dev = account("codex", "email", "dev@example.com");
@@ -296,7 +306,7 @@ check("an offline machine's readings stay", account("grok", "unidentified", ".gr
 // A folder a machine stops sending is gone from it.
 daemonB.send(JSON.stringify({ type: "usage", accounts: [fromCliOnB] }));
 await Bun.sleep(500);
-check("a folder a daemon stops sending is deleted", Bun.deepEquals(account("codex", "email", "dev@example.com")?.machines.map((m: any) => m.machine), ["A"]), accounts());
+check("a folder a daemon stops sending is deleted", Bun.deepEquals(account("codex", "email", "dev@example.com")?.machines.map((m: any) => m.machineKey), [key("A")]), accounts());
 daemonB.close();
 
 // `skill-sync add`: an agent puts a skill on the synced list without the dashboard.
@@ -341,41 +351,43 @@ check("a folder that comes back is new: unticked, its old skills gone", Bun.deep
 // Signing a machine in through a sign-in request, with the daemon's own calls: the page approves, only the claim
 // secret collects the token, once. /dev/approve stands in for the passkey, which needs a real authenticator.
 const { openSignInRequest, claimSignInRequest } = await import(`${SS}/server.ts`);
-const opened = await openSignInRequest({ endpoint: E, machine: "d" });
+const opened = await openSignInRequest({ endpoint: E, key: signedIn.key, id: "d" });
 const requestId = new URL(opened.url).searchParams.get("request");
 // wrangler dev serves this service as its production host, so the page is fetched from the local copy by path.
 const approvePageHere = `${E}/approve?request=${requestId}`;
 check("a sign-in request gives a page on this service and a claim secret", new URL(opened.url).pathname === "/approve" && requestId !== null
   && typeof opened.claimSecret === "string" && !opened.url.includes(opened.claimSecret), opened.url);
 check("the page names the machine it signs in", (await (await fetch(approvePageHere)).text()).includes("Signing in <strong>d</strong>"));
-check("before approval the claim is pending", (await claimSignInRequest({ endpoint: E, claimSecret: opened.claimSecret })).state === "pending");
-check("a wrong secret claims nothing", (await claimSignInRequest({ endpoint: E, claimSecret: "guess" })).state === "expired");
+const claimAs = (claimSecret: string) => claimSignInRequest({ endpoint: E, claimSecret, machineKey: signedIn });
+check("before approval the claim is pending", (await claimAs(opened.claimSecret)).state === "pending");
+check("a wrong secret claims nothing", (await claimAs("guess")).state === "expired");
 check("approving needs a passkey", (await fetch(`${E}/dev/approve?request=${requestId}`, { method: "POST" })).status === 401);
 check("approved with the passkey", (await fetch(`${E}/dev/approve?request=${requestId}&token=${T}`, { method: "POST" })).status === 200);
-const claimed = await claimSignInRequest({ endpoint: E, claimSecret: opened.claimSecret });
-check("the claim then carries the machine's token", claimed.state === "approved", claimed.state);
+const claimed = await claimAs(opened.claimSecret);
+check("the claim then carries the machine's token and ID", claimed.state === "approved" && claimed.id === "d", claimed);
 const issued = claimed.state === "approved" ? claimed.token : "";
-check("the token works for d", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, "x-skill-sync-machine": "d" } })).status === 200);
-check("and only for d", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, "x-skill-sync-machine": "E" } })).status === 403);
-check("a request yields its token once", (await claimSignInRequest({ endpoint: E, claimSecret: opened.claimSecret })).state === "expired");
+check("the token works for d", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, [MACHINE_KEY_HEADER]: key("D") } })).status === 200);
+check("and only for d's key", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${issued}`, [MACHINE_KEY_HEADER]: key("E") } })).status === 403);
+check("a request yields its token once", (await claimAs(opened.claimSecret)).state === "expired");
 check("its page then says it expired", (await (await fetch(approvePageHere)).text()).includes("has expired"));
-check("a sign-in request needs a machine name", (await fetch(`${E}/cli/sign-in-requests`, { method: "POST", body: "{}" })).status === 400);
+check("a sign-in request needs a machine key and ID", (await fetch(`${E}/cli/sign-in-requests`, { method: "POST", body: "{}" })).status === 400);
+check("a daemon from before machine keys is told to upgrade",
+  (await fetch(`${E}/cli/sign-in-requests`, { method: "POST", body: JSON.stringify({ machine: "d" }) })).status === 426);
 check("the old 127.0.0.1 hand-off is gone", (await fetch(`${E}/cli/login?port=4000&machine=D`)).status !== 200);
 
 // A token copied from one machine onto another: the service names a machine only from the token's row, and
 // refuses a request from a machine configured as another one, saying whose token it is.
 const { TokenOfAnotherMachine } = await import(`${SS}/server.ts`);
-const { MACHINE_HEADER } = await import(`${SS}/wire.ts`);
 const copied = "token-issued-to-A";
 const inserted = Bun.spawnSync(["bunx", "wrangler", "d1", "execute", "jive-skill-sync-db", "--local", "--persist-to", join(import.meta.dir, "../.e2e/state"),
-  "--command", `INSERT INTO device_tokens (token_hash, machine, created_at) VALUES ('${await sha256(copied)}', 'A', 0)`], { cwd: join(import.meta.dir, "..") });
+  "--command", `INSERT INTO device_tokens (token_hash, machine_key, created_at) VALUES ('${await sha256(copied)}', '${key("A")}', 0)`], { cwd: join(import.meta.dir, "..") });
 check("a token issued to A is stored", inserted.exitCode === 0, inserted.stderr.toString().slice(-300));
-const as = (machine: string) => ({ authorization: `Bearer ${copied}`, [MACHINE_HEADER]: machine, "content-type": "application/json" });
+const as = (machine: string) => ({ authorization: `Bearer ${copied}`, [MACHINE_KEY_HEADER]: key(machine), "content-type": "application/json" });
 check("the token works from A", (await fetch(`${E}/skills`, { headers: as("A") })).status === 200);
 const fromB = await fetch(`${E}/skills`, { headers: as("B") });
 const fromBBody = await fromB.json() as { tokenMachine?: string };
-check("from a machine configured as B it is refused, naming A", fromB.status === 403 && fromBBody.tokenMachine === "A", { status: fromB.status, fromBBody });
-check("a request that names no machine is refused too", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${copied}` } })).status === 403);
+check("from a machine with B's key it is refused, naming A", fromB.status === 403 && fromBBody.tokenMachine === await idOf("A"), { status: fromB.status, fromBBody });
+check("a request that names no machine key is told to upgrade", (await fetch(`${E}/skills`, { headers: { authorization: `Bearer ${copied}` } })).status === 426);
 const copiedWrite = await fetch(`${E}/files`, {
   method: "PUT", headers: as("B"),
   body: JSON.stringify({ path: "copied/SKILL.md", hash: await sha256("c"), content: btoa("c"), editedAt: Date.now() }),
@@ -396,14 +408,14 @@ const wroteAsA = await fetch(`${E}/files`, {
 });
 const owned = ((await (await fetch(`${E}/files?since=0`, { headers: as("A") })).json()).files as { path: string; updatedBy: string }[])
   .find((file) => file.path === "owned/SKILL.md");
-check("an edit is recorded as the token's machine's, whatever the body says", wroteAsA.status === 200 && owned?.updatedBy === "A", owned);
-const copiedDaemon = await syncOnce({ endpoint: E, token: copied, machine: "B", exclude: [] }, folders.B, { cursor: 0, known: {} }, new Set(["foo"]))
+check("an edit is recorded as the token's machine's, whatever the body says", wroteAsA.status === 200 && owned?.updatedBy === await idOf("A"), owned);
+const copiedDaemon = await syncOnce({ endpoint: E, token: copied, machineKey: key("B"), exclude: [] }, folders.B, { cursor: 0, known: {} }, new Set(["foo"]))
   .then(() => undefined, (cause: unknown) => cause);
-check("B's daemon learns the token is A's", copiedDaemon instanceof TokenOfAnotherMachine && copiedDaemon.tokenMachine === "A" && copiedDaemon.configuredMachine === "B", String(copiedDaemon));
+check("B's daemon learns the token is A's", copiedDaemon instanceof TokenOfAnotherMachine && copiedDaemon.tokenMachine === await idOf("A"), String(copiedDaemon));
 
 // Skill refinement: a daemon's report is stored and passed to every open dashboard, kept while its machine is offline and
 // sent to a page opened later; a limit set on the page reaches that machine's daemon and no other.
-const reportsOf = (machine: string) => refinementReports.filter((report) => report.machine === machine);
+const reportsOf = (machine: string) => refinementReports.filter((report) => report.machineKey === key(machine));
 const limitsTo = (ws: WebSocket) => {
   const received: any[] = [];
   ws.onmessage = (event) => { const message = JSON.parse(String(event.data)); if (message.type === "setLimit") received.push(message); };
@@ -425,12 +437,12 @@ daemonR.send(JSON.stringify({ type: "refinement", refinement: { state: "running"
 await Bun.sleep(500);
 check("a report not in the dashboard's shape is dropped", reportsOf("R").length === 1, reportsOf("R").length);
 const figuresRoute = (query: Record<string, string>, headers: Record<string, string>) => fetch(`${E}/dashboard/refinement-figures?${new URLSearchParams(query)}`, { headers });
-const figuresRead = await figuresRoute({ machine: "R", workflow: "Skill refinement" }, { cookie });
+const figuresRead = await figuresRoute({ machineKey: key("R"), workflow: "Skill refinement" }, { cookie });
 check("an opened workflow's figures are served as its machine reported them", figuresRead.status === 200 && JSON.stringify(await figuresRead.json()) === JSON.stringify(figuresOfR), figuresRead.status);
-check("a workflow the machine did not report has no figures", (await figuresRoute({ machine: "R", workflow: "toString" }, { cookie })).status === 404);
-check("a machine whose workflow is not running has no figures", (await figuresRoute({ machine: "S", workflow: "Skill refinement" }, { cookie })).status === 404);
-check("figures are served only to a signed-in page", (await figuresRoute({ machine: "R", workflow: "Skill refinement" }, {})).status === 401);
-dashboard.send(JSON.stringify({ type: "setLimit", machine: "R", workflow: "Skill refinement", limit: "agents", value: 2 }));
+check("a workflow the machine did not report has no figures", (await figuresRoute({ machineKey: key("R"), workflow: "toString" }, { cookie })).status === 404);
+check("a machine whose workflow is not running has no figures", (await figuresRoute({ machineKey: key("S"), workflow: "Skill refinement" }, { cookie })).status === 404);
+check("figures are served only to a signed-in page", (await figuresRoute({ machineKey: key("R"), workflow: "Skill refinement" }, {})).status === 401);
+dashboard.send(JSON.stringify({ type: "setLimit", machineKey: key("R"), workflow: "Skill refinement", limit: "agents", value: 2 }));
 await Bun.sleep(500);
 check("a limit set on the page reaches that machine's daemon", JSON.stringify(limitsToR) === JSON.stringify([{ type: "setLimit", workflow: "Skill refinement", limit: "agents", value: 2 }]), limitsToR);
 check("and no other machine's", limitsToS.length === 0, limitsToS);
@@ -442,7 +454,7 @@ laterPage.onmessage = (event) => { const message = JSON.parse(event.data as stri
 await new Promise((resolve) => (laterPage.onopen = resolve));
 await Bun.sleep(500);
 check("a page opened later gets each machine's last report, an offline machine's included",
-  laterReports.map((report) => `${report.machine}:${report.refinement.state}`).sort().join(",") === "R:running,S:notRunning", laterReports);
+  laterReports.map((report) => `${report.machineKey}:${report.refinement.state}`).sort().join(",") === [`${key("R")}:running`, `${key("S")}:notRunning`].sort().join(","), laterReports);
 laterPage.close();
 daemonS.close();
 
@@ -453,7 +465,7 @@ daemonS.close();
 const DISCORD_TOKEN = `not-a-real-bot-token.${"x".repeat(50)}`;
 const notDelivered = () => snapshots.filter((message) => message.type === "discordBotTokenNotDelivered");
 const setToken = async (machine: string, token: string) => {
-  dashboard.send(JSON.stringify({ type: "setDiscordBotToken", machine, token }));
+  dashboard.send(JSON.stringify({ type: "setDiscordBotToken", machineKey: key(machine), token }));
   await Bun.sleep(500);
 };
 const daemonD = new WebSocket(`${E.replace("http", "ws")}/daemon`, {
@@ -470,7 +482,7 @@ check("a daemon with no bot shows none", JSON.stringify(machineView("D")?.discor
 await setToken("D", DISCORD_TOKEN);
 check("a token set on the page reaches that machine's daemon as it was typed", JSON.stringify(tokensToD) === JSON.stringify([{ type: "setDiscordBotToken", token: DISCORD_TOKEN }]), tokensToD.length);
 await setToken("Q", DISCORD_TOKEN);
-check("one for an offline machine is refused, and the page says so", notDelivered().at(-1)?.machine === "Q" && notDelivered().at(-1)?.reason.includes("offline"), notDelivered().at(-1));
+check("one for an offline machine is refused, and the page says so", notDelivered().at(-1)?.machineKey === key("Q") && notDelivered().at(-1)?.reason.includes("offline"), notDelivered().at(-1));
 await setToken("D", "not a token");
 check("text that is no token never reaches the daemon", tokensToD.length === 1 && notDelivered().at(-1)?.reason.includes("not a Discord bot token"), notDelivered().at(-1));
 daemonD.send(JSON.stringify({ type: "discordBot", bot: { state: "valid", name: "Jive", applicationId: "1535369508280078396" } }));
@@ -487,7 +499,7 @@ const seeded = Bun.spawnSync(["bunx", "wrangler", "d1", "execute", "jive-skill-s
 check("the local dashboard has a session for Slack setup", seeded.exitCode === 0);
 const slackCookie = cookie.split("=")[0] + "=" + slackSession;
 const setupPage = new WebSocket(`${E.replace("http", "ws")}/dashboard/live`, { headers: { cookie: slackCookie, origin: E } } as never);
-const setupMessages: { type: string; machines?: { machine: string; slackConnection?: string }[] }[] = [];
+const setupMessages: { type: string; machines?: { key: string; slackConnection?: string }[] }[] = [];
 setupPage.onmessage = (event) => setupMessages.push(JSON.parse(String(event.data)));
 await new Promise((resolve, reject) => { setupPage.onopen = resolve; setupPage.onerror = reject; });
 const slackTokens = { botToken: "xoxb-" + "b".repeat(30), userToken: "xoxp-" + "p".repeat(30) };
@@ -497,8 +509,8 @@ daemonD.addEventListener("message", (event) => {
 });
 daemonD.send(JSON.stringify({ type: "slackBot", bot: { state: "none" } }));
 await Bun.sleep(500);
-const slackConnection = setupMessages.filter((m) => m.type === "snapshot").at(-1)?.machines?.find((m) => m.machine === "D")?.slackConnection;
-const setSlack = JSON.stringify({ type: "setSlackTokens", machine: "D", slackConnection, ...slackTokens });
+const slackConnection = setupMessages.filter((m) => m.type === "snapshot").at(-1)?.machines?.find((m) => m.key === key("D"))?.slackConnection;
+const setSlack = JSON.stringify({ type: "setSlackTokens", machineKey: key("D"), slackConnection, ...slackTokens });
 setupPage.send(setSlack);
 await Bun.sleep(500);
 check("the dashboard sends the Slack pair to the selected daemon", slackToD.length === 1 &&

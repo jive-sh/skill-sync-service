@@ -18,18 +18,18 @@ type Socket = Pick<WebSocket, "readyState" | "deserializeAttachment" | "send">;
 
 interface Selection {
   readonly ctx: { getWebSockets(tag: string): ReadonlyArray<Socket> };
-  readonly machine: string;
+  readonly machineKey: string;
   readonly closing?: Socket;
 }
 
-/** Count every open connection for this name, even one that has not reported a bot yet. */
-function recipient({ ctx, machine, closing }: Selection) {
-  const open = ctx.getWebSockets(`machine:${machine}`).filter((ws) => ws !== closing && ws.readyState === WebSocket.OPEN);
+/** Count every open connection for this machine key, even one that has not reported a bot yet. */
+function recipient({ ctx, machineKey, closing }: Selection) {
+  const open = ctx.getWebSockets(`machine:${machineKey}`).filter((ws) => ws !== closing && ws.readyState === WebSocket.OPEN);
   if (open.length === 0) return "The computer is offline.";
-  if (open.length !== 1) return "More than one computer is connected under this name.";
+  if (open.length !== 1) return "More than one computer is connected with this key.";
   const socket = open[0]!;
   const device = socket.deserializeAttachment() as Attachment;
-  if (device?.kind !== "daemon" || device.machine !== machine || !device.deviceHash || !device.connection || !device.slackBot) {
+  if (device?.kind !== "daemon" || device.machineKey !== machineKey || !device.deviceHash || !device.connection || !device.slackBot) {
     return "This connection has not reported Slack support.";
   }
   return { socket, device };
@@ -52,16 +52,16 @@ export async function forwardSlackTokens(input: {
   const sender = dashboard.deserializeAttachment() as Attachment;
   if (sender?.kind !== "dashboard" || !sender.sessionHash) return "Sign in again to set Slack tokens.";
   if (!isSlackTokens(change)) return "Enter a Slack bot token (xoxb-) and a user token (xoxp-).";
-  const selection = { ctx, machine: change.machine };
+  const selection = { ctx, machineKey: change.machineKey };
   const target = recipient(selection);
   if (typeof target === "string") return target;
   const stale = "The connection changed. Enter both tokens again.";
   if (change.slackConnection !== target.device.connection) return stale;
-  // Check both original sign-ins in one read. Neither a machine name nor a replacement token proves ownership.
+  // Check both original sign-ins in one read. Neither a machine key nor a replacement token proves ownership.
   try {
     const session = await db.prepare(`SELECT s.expires_at FROM sessions s JOIN device_tokens d ON d.token_hash = ?
-                                       WHERE s.token_hash = ? AND d.machine = ?`)
-      .bind(target.device.deviceHash, sender.sessionHash, change.machine).first<{ expires_at: number }>();
+                                       WHERE s.token_hash = ? AND d.machine_key = ?`)
+      .bind(target.device.deviceHash, sender.sessionHash, change.machineKey).first<{ expires_at: number }>();
     if (!session || !(session.expires_at > Date.now())) return "Check that the dashboard and computer are still signed in.";
   } catch {
     return "Could not verify both sign-ins. No tokens were sent.";

@@ -8,7 +8,7 @@
   "devDependencies": {
     "@cfworker/json-schema": "4.1.9",
     "@cloudflare/workers-types": "^4.20250204.0",
-    "@jive-sh/skill-sync": "^0.31.33",
+    "@jive-sh/skill-sync": "^0.32.0",
     "@jive-sh/workflow-platform": "^0.7.0",
     "@modelcontextprotocol/sdk": "1.32.3",
     "@simplewebauthn/server": "^14.0.3",
@@ -26,11 +26,11 @@
   "scripts": {
     "jive:cicd:get-config": "bun -e \"process.stdout.write(JSON.stringify(require('./package.json').jive))\"",
     "jive:cicd:build": "bun run build:client && wrangler deploy --dry-run --outdir dist",
-    "jive:cicd:audit": "tsc --noEmit -p ci/tsconfig.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p src/client/tsconfig.json && bun test ./test/deploy.test.ts ./test/mcp.test.ts ./test/discord-invite.test.ts ./test/slack.test.ts ./test/comments.test.ts",
+    "jive:cicd:audit": "tsc --noEmit -p ci/tsconfig.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p src/client/tsconfig.json && bun test ./test/deploy.test.ts ./test/mcp.test.ts ./test/discord-invite.test.ts ./test/slack.test.ts ./test/comments.test.ts ./test/machines.test.ts",
     "jive:cicd:deploy:plan": "echo '{\"deploy\":true,\"url\":\"https://skill-sync.jive.sh/\"}'",
     "jive:cicd:upload-artifacts": "true",
     "jive:cicd:deploy": "bun run build:client && bun ci/deploy.ts",
-    "schema": "wrangler d1 execute jive-skill-sync-db --remote --file src/schema.sql",
+    "schema": "wrangler d1 migrations apply jive-skill-sync-db --remote",
     "dev": "bun run build:client && wrangler dev --port 8799 --local",
     "build:client": "bun build src/client/refinement-tab.tsx --outdir public --entry-naming refinement.[ext] --asset-naming refinement.[ext] --production --target browser"
   },

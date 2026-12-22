@@ -9,7 +9,7 @@ const endpoint = "http://127.0.0.1:8799";
 const headers = {
   authorization: "Bearer devtok",
   "content-type": "application/json",
-  "x-skill-sync-machine": "conditional-write-test",
+  "x-skill-sync-machine-key": "w".repeat(43),
 };
 const hashOf = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 const newPath = () => `conditional-${crypto.randomUUID()}/SKILL.md`;

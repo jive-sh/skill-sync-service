@@ -2,6 +2,20 @@
 
 This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive.sh/) and syncs skills across computers.
 
+## Computers, keys and IDs
+
+Each computer's daemon makes an Ed25519 key on first run and keeps the private half on the computer. The public
+half is the computer's permanent identity. The D1 table `machines` maps each key to the computer's ID, its only
+name: lowercase letters, digits and single hyphens, unique across computers, enforced by the table itself.
+Every other table that stores a computer stores its key, so renaming a computer on the dashboard changes one row.
+A rename to an ID another computer has, or to one that breaks the rule, is refused and the dashboard says why.
+
+Signing in proves the key: the daemon signs its claim with it. Every later request names the key in the
+`x-skill-sync-machine-key` header, and the service refuses a token used with another computer's key.
+A daemon from before keys (skill-sync 0.31 and older) is refused with HTTP 426 and a message to run
+`skill-sync upgrade`. Computers known before keys keep their data: their daemon, after upgrading, proves its
+new key with its old token once (`POST /cli/machine-key`), and every row moves to that key.
+
 ## Connect an MCP client
 
 A remote client can inspect workflows and submit events to selected computers over the daemon’s
@@ -9,7 +23,8 @@ existing connection. No computer needs an inbound port.
 
 1. Sign in to the dashboard with your passkey and open [MCP clients](https://skill-sync.jive.sh/mcp-clients).
 2. Name the client and select the workflows it can use. The page only lists workflows that an online
-   daemon advertises. Each ID includes the registered machine name, for example `alex-pr-watch`.
+   daemon advertises. Each ID is `<machine ID>.<workflow>`, for example `panda.pr-watch`. Renaming a
+   computer on the dashboard renames its workflow IDs; the client keeps its access to them.
 3. Choose **Read only** for discovery or **Read and submit with approval** for a shared agent.
    Reserve **Read and submit directly** for trusted automation. It bypasses the approval requirement
    only for events whose workflow permits direct submission.
@@ -73,8 +88,8 @@ The hub sends a post identifier to one signed-in computer. The daemon checks its
 using its own account. Without a matching route, the daemon continues checking every 30 seconds.
 
 Configure the Worker secret `COMMENT_SOURCES` as a JSON array. Each entry has a unique `id` of letters, digits,
-underscores or hyphens, an `organization`, a `machine` name and its existing `deviceHash` from
-`device_tokens.token_hash`. Use the registered machine ID, which can differ from its display name.
+underscores or hyphens, an `organization` and the existing `deviceHash` of the computer to notify, from
+`device_tokens.token_hash`. An entry that still has the old `machine` field works; the field is ignored.
 A change of sign-in requires a new hash. Use organization credentials provisioned for the server. Keep the
 daemon's tokens on its computer. Never put the array in source control, a dashboard message or a log.
 
@@ -118,7 +133,7 @@ uses replies for approvals. Only a currently authorized, unambiguous connection 
 A push to `main` runs the shared Jive pipeline. The production job builds the dashboard,
 looks up the Jive organization server and requests a five-minute Cloudflare credential
 for `jive-skill-sync` using its GitHub Actions identity. Only then can Wrangler apply
-the D1 schema and deploy the Worker. There is no repository secret fallback.
+the D1 migrations in `migrations/` and deploy the Worker. There is no repository secret fallback.
 
 The organization owner connects Cloudflare with **Deployments** selected and enables
 **Sensitive scopes → Account API Token Provisioning** on Cloudflare’s consent page.

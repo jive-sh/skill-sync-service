@@ -8,9 +8,9 @@ import type { Env } from "./env";
  * One query used by both the worker (answering a registration) and the hub (pushing a dashboard change),
  * so the two can never disagree about what a checkbox means.
  */
-export async function prefsFor(env: Env, machine: string): Promise<FolderPrefs[]> {
+export async function prefsFor(env: Env, machineKey: string): Promise<FolderPrefs[]> {
   const [folders, list] = await env.DB.batch([
-    env.DB.prepare("SELECT path FROM folders WHERE machine = ? AND enabled = 1 ORDER BY path").bind(machine),
+    env.DB.prepare("SELECT path FROM folders WHERE machine_key = ? AND enabled = 1 ORDER BY path").bind(machineKey),
     env.DB.prepare("SELECT skill FROM synced_skills ORDER BY skill"),
   ]);
   const skills = ((list?.results ?? []) as { skill: string }[]).map((row) => row.skill);
