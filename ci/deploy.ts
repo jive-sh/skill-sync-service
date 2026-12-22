@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { COMPUTERS_SQL, describeComputers } from "./computers";
 
 // The directory identifies the organization's server. Only that server receives
 // the second identity token and checks this repository's grant on the Worker.
@@ -94,4 +95,22 @@ if (import.meta.main) {
     const code = await Bun.spawn(command, { env, stdout: "inherit", stderr: "inherit" }).exited;
     if (code !== 0) process.exit(code);
   }
+  // What the deploy is checked against afterwards: each computer's last sign of life. A failure here fails no deploy.
+  const computers = await readComputers({ accountId: variables.CLOUDFLARE_ACCOUNT_ID, token: variables.CLOUDFLARE_API_TOKEN,
+    databaseId: database.database_id }).catch((cause: unknown) => [`could not read the computers: ${String(cause)}`]);
+  console.log(["Computers after this deploy:", ...computers].join("\n  "));
+}
+
+/** `describeComputers` for the rows D1 holds now, read with the deploy's token. */
+export async function readComputers(input: { readonly accountId: string; readonly token: string; readonly databaseId: string }, send = fetch): Promise<string[]> {
+  const response = await send(`https://api.cloudflare.com/client/v4/accounts/${input.accountId}/d1/database/${input.databaseId}/query`, {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+    headers: { Authorization: "Bearer " + input.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ sql: COMPUTERS_SQL }),
+  });
+  if (!response.ok) throw Error("HTTP " + response.status);
+  const body = z.object({ result: z.array(z.object({ results: z.array(z.object({
+    id: z.string(), key: z.string(), needs_id: z.number(), last_seen: z.number().nullable(), last_session: z.number().nullable(),
+  })) })).length(1) }).parse(await response.json());
+  return describeComputers(body.result[0]!.results);
 }
