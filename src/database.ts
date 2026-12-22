@@ -194,9 +194,21 @@ async function settle<A>(effect: Effect.Effect<A, unknown>): Promise<A> {
   throw failureOf(Cause.squash(exit.cause));
 }
 
+/**
+ * An `Error` with the database's own message. effect/sql wraps what D1 or SQLite threw as an `SqlError` whose `reason`
+ * holds it as `cause` ("Failed to execute batch" → "UNIQUE constraint failed: machines.id"), so this follows `reason`
+ * and `cause` down to the innermost failure and takes its message.
+ */
 function failureOf(failure: unknown): Error {
-  if (failure instanceof Error) return failure;
-  const message = typeof failure === "object" && failure !== null && "message" in failure ? String(failure.message) : String(failure);
+  let innermost = failure;
+  for (let depth = 0; depth < 10; depth++) {
+    if (typeof innermost !== "object" || innermost === null) break;
+    const next = "reason" in innermost && innermost.reason !== undefined ? innermost.reason
+      : "cause" in innermost && innermost.cause !== undefined ? innermost.cause : undefined;
+    if (next === undefined || next === innermost) break;
+    innermost = next;
+  }
+  const message = typeof innermost === "object" && innermost !== null && "message" in innermost ? String(innermost.message) : String(innermost);
   return new Error(message, { cause: failure });
 }
 
