@@ -618,11 +618,13 @@ function discordBotFrom(value: unknown): DiscordBot | undefined {
 }
 
 /**
- * One workflow's figures as a machine last reported them: what `WorkflowsDashboard` reads from its `figuresUrl` when that
- * workflow is opened. None when the machine has no report, or its workflow is not running or not of that name.
+ * One workflow's figures as the machine with ID `machineId` last reported them: what `WorkflowsDashboard` reads from its
+ * `figuresUrl` when that workflow is opened. The page names machines by ID only. None when no machine has that ID, it has
+ * no report, or its workflow is not running or not of that name.
  */
-export async function refinementFigures(env: Env, machineKey: string, workflow: string): Promise<object | undefined> {
-  const row = await env.DB.prepare("SELECT refinement FROM machine_refinements WHERE machine_key = ?").bind(machineKey).first<{ refinement: string }>();
+export async function refinementFigures(env: Env, machineId: string, workflow: string): Promise<object | undefined> {
+  const row = await env.DB.prepare(`SELECT r.refinement FROM machine_refinements r JOIN machines m ON m.key = r.machine_key
+                                    WHERE m.id = ? AND m.needs_id = 0`).bind(machineId).first<{ refinement: string }>();
   if (row === null) return undefined;
   const refinement = refinementFrom(JSON.parse(row.refinement));
   return refinement?.state === "running" && Object.hasOwn(refinement.data.figures, workflow) ? refinement.data.figures[workflow] : undefined;

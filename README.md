@@ -12,7 +12,8 @@ renaming a computer on the dashboard changes one row. A rename to an ID another 
 the rule, is refused and the dashboard says why. People only ever see the ID; a computer without one reads "No ID".
 
 A computer's first sign-in must ask for an ID (`skill-sync login --id <id>`); a missing, invalid or taken ID is
-refused with the rule. A computer the service already knows keeps its ID. Signing in proves the key: the daemon's
+refused with the rule. A computer the service already knows keeps its ID: its sign-in sends no ID, and one that
+sends `--id` is refused with a message to rename it on the dashboard instead. Signing in proves the key: the daemon's
 claim is signed by jive-daemon. The sign-in gives a device token, which only starts sessions: the daemon asks for a
 challenge (`POST /cli/session-challenges`), has jive-daemon sign it, and sends the signature
 (`POST /cli/sessions`) for a session token. Every other request carries the session token and names the key in the
@@ -144,6 +145,20 @@ A push to `main` runs the shared Jive pipeline. The production job builds the da
 looks up the Jive organization server and requests a five-minute Cloudflare credential
 for `jive-skill-sync` using its GitHub Actions identity. Only then can Wrangler apply
 the D1 migrations in `migrations/` and deploy the Worker. There is no repository secret fallback.
+A brand-new credential is refused by D1 for a few seconds, so the deploy asks D1 for `SELECT 1` every
+2 seconds, for up to 60 seconds, before it migrates.
+
+### Release order
+
+Daemons upgrade themselves from npm within five minutes of a publish, so the service must be ready
+for a new daemon before that daemon exists:
+
+1. Deploy the service first, and wait for its pipeline to finish.
+2. Then publish the `@jive-sh/skill-sync` version that needs it.
+
+When a service change would break the daemons already running, the service accepts both the old and
+the new protocol for exactly one release. The release after that removes the old protocol, and the
+service then refuses older daemons with HTTP 426 and a message to run `skill-sync upgrade`.
 
 The organization owner connects Cloudflare with **Deployments** selected and enables
 **Sensitive scopes → Account API Token Provisioning** on Cloudflare’s consent page.

@@ -30,10 +30,15 @@ export async function createSignInRequest(request: Request, env: Env): Promise<R
   if (typeof body.key === "string" && isRetiredMachineKey(body.key)) return json({ error: UPGRADE_REQUIRED_ERROR }, 426);
   if (typeof body.key !== "string" || !isMachineKey(body.key)) return json({ error: "key must be this computer's Jive machine key, from jive-daemon" }, 400);
   const known = await env.DB.prepare("SELECT id, needs_id FROM machines WHERE key = ?").bind(body.key).first<{ id: string; needs_id: number }>();
-  // A machine the service knows keeps its ID. Any other, and one with no ID, must ask for a valid ID no machine has.
+  // A machine the service knows keeps its ID, and asking for one is refused: an ID changes only by a dashboard rename.
+  // Any other machine, and one with no ID, must ask for a valid ID no machine has.
   let id: string;
-  if (known !== null && known.needs_id === 0) id = known.id;
-  else {
+  if (known !== null && known.needs_id === 0) {
+    if (body.id !== undefined) {
+      return json({ error: `this computer already has the ID "${known.id}": sign in without --id, and rename it on the dashboard` }, 409);
+    }
+    id = known.id;
+  } else {
     if (body.id === undefined) return json({ error: MACHINE_NEEDS_ID_ERROR }, 400);
     if (typeof body.id !== "string" || !isMachineId(body.id)) return json({ error: `"${String(body.id)}" is not a machine ID: use ${MACHINE_ID_RULE}` }, 400);
     id = body.id;

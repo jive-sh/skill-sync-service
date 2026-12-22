@@ -46,11 +46,12 @@ const stamp = (at: number): string => {
   return `${day}${clock} · ${ago}`;
 };
 
-/** The name a computer is shown by: its ID, or "No ID" for one without, never its key. */
-export const computerName = (machineIds: Readonly<Record<string, string | null>>, machineKey: string): string =>
-  machineIds[machineKey] ?? "No ID";
+/** The name of a computer with no ID: a computer is shown by its ID, never its key. */
+const NO_ID = "No ID";
 
-function Computer({ report, machine, name, source }: { readonly report: MachineRefinement; readonly machine: MachineView | undefined; readonly name: string; readonly source: RefinementSource }) {
+/** `id` is the computer's ID, null for one with no ID: it names the computer and its figures, never its key. */
+function Computer({ report, machine, id, source }: { readonly report: MachineRefinement; readonly machine: MachineView | undefined; readonly id: string | null; readonly source: RefinementSource }) {
+  const name = id ?? NO_ID;
   const online = machine?.online === true;
   const heading = (
     <div className="row head">
@@ -77,7 +78,8 @@ function Computer({ report, machine, name, source }: { readonly report: MachineR
         // Skill refinement has no sub-workflow step, so the top level is the only one and every link stays on this tab.
         path={[]}
         hrefOf={() => "#refinement"}
-        figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machineKey: report.machineKey, workflow })}`}
+        // A computer with no ID has no figures to ask for: the service finds a computer's figures by its ID.
+        figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machine: id ?? "", workflow })}`}
         header={heading}
         sourceHref={(link) => `${SOURCE_ROOT}${link.path}#L${link.line}`}
         setLimit={online ? (change) => source.setLimit(report.machineKey, change) : undefined}
@@ -99,7 +101,7 @@ function RefinementTab({ source }: { readonly source: RefinementSource }) {
   if (state.refinements.length === 0) {
     return <p className="empty">No computer has reported its skill refinement workflow yet.</p>;
   }
-  return <>{state.refinements.map((report) => <Computer key={report.machineKey} report={report} machine={byMachine.get(report.machineKey)} name={computerName(state.machineIds, report.machineKey)} source={source} />)}</>;
+  return <>{state.refinements.map((report) => <Computer key={report.machineKey} report={report} machine={byMachine.get(report.machineKey)} id={state.machineIds[report.machineKey] ?? null} source={source} />)}</>;
 }
 
 const source = window.skillSyncRefinement;

@@ -317,9 +317,12 @@ test("signing in: an old daemon is told to upgrade, and a new computer must give
   expect(taken.status).toBe(409);
   expect(taken.body.error).toContain("--id");
 
-  // A computer the service knows keeps its ID, whatever it asks for, and needs to ask for none.
-  const known = await create({ key: mac.key, id: "studio" });
-  expect(await openSignInRequest(env, new URL(known.body.url).searchParams.get("request")!)).toEqual({ machineId: "panda" });
+  // A computer the service knows keeps its ID: asking for one, even its own, is refused, and it asks for none.
+  for (const id of ["studio", "panda"]) {
+    const asked = await create({ key: mac.key, id });
+    expect(asked.status).toBe(409);
+    expect(asked.body.error).toBe('this computer already has the ID "panda": sign in without --id, and rename it on the dashboard');
+  }
   const bare = await create({ key: mac.key });
   expect(await openSignInRequest(env, new URL(bare.body.url).searchParams.get("request")!)).toEqual({ machineId: "panda" });
 });

@@ -86,7 +86,7 @@ export default {
       }
       if (method === "GET" && path === "/dashboard/refinement-figures") {
         if (!(await hasSession(request, env))) return json({ error: "unauthorized" }, 401);
-        const figures = await refinementFigures(env, url.searchParams.get("machineKey") ?? "", url.searchParams.get("workflow") ?? "");
+        const figures = await refinementFigures(env, url.searchParams.get("machine") ?? "", url.searchParams.get("workflow") ?? "");
         return figures === undefined ? json({ error: "no figures reported for that machine and workflow" }, 404) : json(figures);
       }
 
