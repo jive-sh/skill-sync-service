@@ -19,7 +19,8 @@ import { createRoot } from "react-dom/client";
 
 /** What the page gives this tab. */
 export interface RefinementSource {
-  readonly current: () => { readonly refinements: ReadonlyArray<MachineRefinement>; readonly machines: ReadonlyArray<MachineView> };
+  /** `machineIds` is the snapshot's (`Snapshot.machineIds`): every name this tab shows for a computer comes from it, never from a key. */
+  readonly current: () => { readonly refinements: ReadonlyArray<MachineRefinement>; readonly machines: ReadonlyArray<MachineView>; readonly machineIds: Readonly<Record<string, string | null>> };
   /** Calls `listener` after each report or snapshot; returns how to stop. */
   readonly subscribe: (listener: () => void) => () => void;
   /** Sends a limit to a computer's daemon through the hub; fails when the page or the computer is not connected. */
@@ -45,9 +46,12 @@ const stamp = (at: number): string => {
   return `${day}${clock} · ${ago}`;
 };
 
-function Computer({ report, machine, source }: { readonly report: MachineRefinement; readonly machine: MachineView | undefined; readonly source: RefinementSource }) {
+/** The name a computer is shown by: its ID, or "No ID" for one without, never its key. */
+export const computerName = (machineIds: Readonly<Record<string, string | null>>, machineKey: string): string =>
+  machineIds[machineKey] ?? "No ID";
+
+function Computer({ report, machine, name, source }: { readonly report: MachineRefinement; readonly machine: MachineView | undefined; readonly name: string; readonly source: RefinementSource }) {
   const online = machine?.online === true;
-  const name = machine?.id ?? report.machineKey;
   const heading = (
     <div className="row head">
       <span className="dot" />
@@ -95,7 +99,7 @@ function RefinementTab({ source }: { readonly source: RefinementSource }) {
   if (state.refinements.length === 0) {
     return <p className="empty">No computer has reported its skill refinement workflow yet.</p>;
   }
-  return <>{state.refinements.map((report) => <Computer key={report.machineKey} report={report} machine={byMachine.get(report.machineKey)} source={source} />)}</>;
+  return <>{state.refinements.map((report) => <Computer key={report.machineKey} report={report} machine={byMachine.get(report.machineKey)} name={computerName(state.machineIds, report.machineKey)} source={source} />)}</>;
 }
 
 const source = window.skillSyncRefinement;

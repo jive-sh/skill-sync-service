@@ -1,5 +1,5 @@
 import {
-  isMachineId, isMachineKey, MACHINE_ID_RULE, signInClaimMessage, UPGRADE_REQUIRED_ERROR,
+  isMachineId, isMachineKey, isRetiredMachineKey, MACHINE_ID_RULE, MACHINE_NEEDS_ID_ERROR, signInClaimMessage, UPGRADE_REQUIRED_ERROR,
   type SignInClaim, type SignInClaimRequest, type SignInRequest, type SignInRequestCreated,
 } from "@jive-sh/skill-sync";
 import type { Env } from "./env";
@@ -27,13 +27,19 @@ const REQUEST_TTL_MS = 10 * 60 * 1000;
 export async function createSignInRequest(request: Request, env: Env): Promise<Response> {
   const body = await request.json().catch(() => ({})) as Partial<Record<keyof SignInRequest | "machine", unknown>>;
   if (body.key === undefined && body.machine !== undefined) return json({ error: UPGRADE_REQUIRED_ERROR }, 426);
-  if (typeof body.key !== "string" || !isMachineKey(body.key)) return json({ error: "key must be the machine's Ed25519 public key in base64url" }, 400);
-  if (typeof body.id !== "string" || !isMachineId(body.id)) return json({ error: `the machine ID must be ${MACHINE_ID_RULE}` }, 400);
-  const known = await env.DB.prepare("SELECT id FROM machines WHERE key = ?").bind(body.key).first<{ id: string }>();
-  // A machine the service knows keeps its ID; a new one may only ask for an ID no machine has.
-  const id = known?.id ?? body.id;
-  if (known === null && await env.DB.prepare("SELECT 1 FROM machines WHERE id = ?").bind(id).first() !== null) {
-    return json({ error: `the machine ID "${id}" is taken: sign in with \`skill-sync login --id <another ID>\`` }, 409);
+  if (typeof body.key === "string" && isRetiredMachineKey(body.key)) return json({ error: UPGRADE_REQUIRED_ERROR }, 426);
+  if (typeof body.key !== "string" || !isMachineKey(body.key)) return json({ error: "key must be this computer's Jive machine key, from jive-daemon" }, 400);
+  const known = await env.DB.prepare("SELECT id, needs_id FROM machines WHERE key = ?").bind(body.key).first<{ id: string; needs_id: number }>();
+  // A machine the service knows keeps its ID. Any other, and one with no ID, must ask for a valid ID no machine has.
+  let id: string;
+  if (known !== null && known.needs_id === 0) id = known.id;
+  else {
+    if (body.id === undefined) return json({ error: MACHINE_NEEDS_ID_ERROR }, 400);
+    if (typeof body.id !== "string" || !isMachineId(body.id)) return json({ error: `"${String(body.id)}" is not a machine ID: use ${MACHINE_ID_RULE}` }, 400);
+    id = body.id;
+    if (await env.DB.prepare("SELECT 1 FROM machines WHERE id = ? AND key <> ?").bind(id, body.key).first() !== null) {
+      return json({ error: `the machine ID "${id}" is taken: sign in with \`skill-sync login --id <another ID>\`` }, 409);
+    }
   }
   const requestId = randomToken();
   const claimSecret = randomToken();
@@ -85,9 +91,12 @@ export async function claimSignInRequest(request: Request, env: Env): Promise<Re
   const token = randomToken();
   try {
     await env.DB.batch([
-      // A new machine takes the ID it asked for; the UNIQUE on `machines.id` refuses it if another machine took it meanwhile.
-      env.DB.prepare("INSERT INTO machines (key, id, created_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING")
+      // A new machine, or a known one with no ID, takes the ID it asked for; the UNIQUE on `machines.id` refuses it if
+      // another machine took it meanwhile. A known machine with an ID keeps it. Two statements rather than an upsert:
+      // a known machine's row repeats its own ID, which the UNIQUE on `id` could refuse before the upsert's key conflict.
+      env.DB.prepare("INSERT INTO machines (key, id, created_at) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM machines WHERE key = ?1)")
         .bind(approved.machine_key, approved.machine_id, now),
+      env.DB.prepare("UPDATE machines SET id = ?, needs_id = 0 WHERE key = ? AND needs_id = 1").bind(approved.machine_id, approved.machine_key),
       env.DB.prepare("INSERT INTO device_tokens (token_hash, machine_key, created_at) VALUES (?, ?, ?)")
         .bind(await sha256Hex(token), approved.machine_key, now),
     ]);

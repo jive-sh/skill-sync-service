@@ -4,17 +4,27 @@ This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive
 
 ## Computers, keys and IDs
 
-Each computer's daemon makes an Ed25519 key on first run and keeps the private half on the computer. The public
-half is the computer's permanent identity. The D1 table `machines` maps each key to the computer's ID, its only
-name: lowercase letters, digits and single hyphens, unique across computers, enforced by the table itself.
-Every other table that stores a computer stores its key, so renaming a computer on the dashboard changes one row.
-A rename to an ID another computer has, or to one that breaks the rule, is refused and the dashboard says why.
+A computer is named by its Jive machine key: a P-256 key that jive-daemon keeps in the Secure Enclave, a TPM or an
+owner-only file, and signs with for skill-sync. The public half is the computer's permanent identity. The D1 table
+`machines` maps each key to the computer's ID, its only name: lowercase letters, digits and single hyphens, unique
+across computers, enforced by the table itself. Every other table that stores a computer stores its key, so
+renaming a computer on the dashboard changes one row. A rename to an ID another computer has, or to one that breaks
+the rule, is refused and the dashboard says why. People only ever see the ID; a computer without one reads "No ID".
 
-Signing in proves the key: the daemon signs its claim with it. Every later request names the key in the
-`x-skill-sync-machine-key` header, and the service refuses a token used with another computer's key.
-A daemon from before keys (skill-sync 0.31 and older) is refused with HTTP 426 and a message to run
-`skill-sync upgrade`. Computers known before keys keep their data: their daemon, after upgrading, proves its
-new key with its old token once (`POST /cli/machine-key`), and every row moves to that key.
+A computer's first sign-in must ask for an ID (`skill-sync login --id <id>`); a missing, invalid or taken ID is
+refused with the rule. A computer the service already knows keeps its ID. Signing in proves the key: the daemon's
+claim is signed by jive-daemon. The sign-in gives a device token, which only starts sessions: the daemon asks for a
+challenge (`POST /cli/session-challenges`), has jive-daemon sign it, and sends the signature
+(`POST /cli/sessions`) for a session token. Every other request carries the session token and names the key in the
+`x-skill-sync-machine-key` header; the service refuses a session used with another computer's key, and a session
+the next one ended. A daemon older than Jive machine keys (skill-sync 0.33 and older) is refused with HTTP 426 and
+a message to run `skill-sync upgrade`.
+
+Computers known under an older key keep their data. At its first session, a daemon whose rows are still under a
+key from before machine keys moves them to its Jive key on its device token alone; one under the Ed25519 key of
+skill-sync 0.32 or 0.33 must also sign with that key. Computers that migration 0002 could only number
+(`machine-<n>`) have no ID: they start no session until someone names them, by `skill-sync login --id <id>` or a
+dashboard rename.
 
 ## Connect an MCP client
 

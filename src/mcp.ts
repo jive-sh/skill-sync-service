@@ -113,7 +113,7 @@ export class WorkflowHub {
     if (request.method === "GET") {
       const [clients, bound] = await db.batch([
         db.prepare("SELECT id,name,access,created_at FROM mcp_clients ORDER BY created_at DESC"),
-        db.prepare("SELECT w.client_id, m.id AS machine_id, w.workflow FROM mcp_client_workflows w JOIN machines m ON m.key = w.machine_key ORDER BY m.id, w.workflow"),
+        db.prepare("SELECT w.client_id, m.id AS machine_id, w.workflow FROM mcp_client_workflows w JOIN machines m ON m.key = w.machine_key WHERE m.needs_id = 0 ORDER BY m.id, w.workflow"),
       ]);
       const workflowsOf = Map.groupBy((bound?.results ?? []) as { client_id: string; machine_id: string; workflow: string }[], row => row.client_id);
       return envelope({

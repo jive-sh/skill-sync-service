@@ -8,7 +8,7 @@ import {
 import type { Env } from "./env";
 import { renameMachine } from "./machines";
 import { prefsFor } from "./prefs";
-import { readCookie, readDeviceToken } from "./session";
+import { readCookie } from "./session";
 import { forwardSlackTokens, slackBotFrom, slackTarget } from "./slack";
 import { accountsFrom, groupAccounts, sessionKey } from "./usage";
 import { sha256Hex } from "./util";
@@ -59,7 +59,8 @@ const SNAPSHOT_QUERIES = {
   folders: "SELECT machine_key, path, enabled, state, detail, last_activity_at, last_activity FROM folders ORDER BY machine_key, path",
   skills: "SELECT machine_key, folder, skill, files FROM skills ORDER BY skill",
   files: "SELECT path, hash, updated_by_key, edited_at FROM files WHERE hash IS NOT NULL ORDER BY path",
-  machines: "SELECT key, id FROM machines",
+  // A machine with no ID (`needs_id`) has a placeholder in `id` that nothing shows: null here.
+  machines: "SELECT key, CASE WHEN needs_id = 0 THEN id END AS id FROM machines",
   // Deleted skills stay in the table so daemons delete their copies, but are no longer on the list.
   synced_skills: "SELECT skill FROM synced_skills WHERE deleted_at IS NULL ORDER BY skill",
   account_readings: "SELECT machine_key, usage, reported_at FROM account_readings",
@@ -182,12 +183,13 @@ export class Hub extends DurableObject<Env> {
     const machineKey = request.headers.get("x-hub-machine-key");
     // Reported by the daemon itself and only ever displayed, so it is shortened rather than checked.
     const version = request.headers.get(DAEMON_VERSION_HEADER)?.slice(0, 64);
-    // A socket can outlive its sign-in. Keep only the lookup hash for the check at Slack delivery.
-    const token = kind === "dashboard" ? readCookie(request) : readDeviceToken(request);
-    if (!token) return new Response("bad connection", { status: 400 });
-    const hash = await sha256Hex(token);
-    const attachment: Attachment | undefined = kind === "dashboard" ? { kind: "dashboard", sessionHash: hash }
-      : kind === "daemon" && machineKey ? { kind: "daemon", machineKey, deviceHash: hash, connection: crypto.randomUUID(), ...(version ? { version } : {}) }
+    // A socket can outlive its sign-in. Keep only the lookup hash for the check at Slack delivery. A daemon's is its
+    // device token's, which the worker found from the session token it authorized (`toHub`), so routes bound to a
+    // sign-in survive the daemon's next session.
+    const cookie = kind === "dashboard" ? readCookie(request) : undefined;
+    const deviceHash = request.headers.get("x-hub-device-hash");
+    const attachment: Attachment | undefined = kind === "dashboard" && cookie ? { kind: "dashboard", sessionHash: await sha256Hex(cookie) }
+      : kind === "daemon" && machineKey && deviceHash ? { kind: "daemon", machineKey, deviceHash, connection: crypto.randomUUID(), ...(version ? { version } : {}) }
       : undefined;
     if (attachment === undefined) return new Response("bad connection", { status: 400 });
 
@@ -525,11 +527,11 @@ export class Hub extends DurableObject<Env> {
     // A machine shows while it has a sign-in, folders or readings; every table references `machines`, so each has an ID.
     const machineKeys = [...new Set([
       ...lastSeen.keys(), ...folderRows.map((row) => row.machine_key), ...accountReadings.map((row) => row.machineKey), ...online.keys(),
-    ])].filter((key) => ids.has(key)).sort((a, b) => ids.get(a)!.localeCompare(ids.get(b)!));
+    ])].filter((key) => ids.has(key)).sort((a, b) => (ids.get(a) ?? "\uffff").localeCompare(ids.get(b) ?? "\uffff"));
 
     const machines: MachineView[] = machineKeys.map((key) => ({
       key,
-      id: ids.get(key)!,
+      id: ids.get(key) ?? null,
       online: online.has(key),
       daemonVersion: online.get(key)?.version ?? null,
       discordBot: online.get(key)?.discordBot ?? null,
@@ -626,9 +628,9 @@ export async function refinementFigures(env: Env, machineKey: string, workflow: 
   return refinement?.state === "running" && Object.hasOwn(refinement.data.figures, workflow) ? refinement.data.figures[workflow] : undefined;
 }
 
-/** Each machine's ID by its key, from the `machines` snapshot table. */
-const machineIds = (rows: ReadonlyArray<unknown>): Map<string, string> =>
-  new Map((rows as { key: string; id: string }[]).map((row) => [row.key, row.id]));
+/** Each machine's ID by its key, from the `machines` snapshot table; null for a machine with no ID. */
+const machineIds = (rows: ReadonlyArray<unknown>): Map<string, string | null> =>
+  new Map((rows as { key: string; id: string | null }[]).map((row) => [row.key, row.id]));
 
 function send(ws: WebSocket, message: unknown): void {
   try {

@@ -5,12 +5,12 @@ import {
 import { loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
 import type { Env } from "./env";
 import { refinementFigures, type SnapshotTable } from "./hub";
-import { authorizeMachine, registerMachineKey } from "./machines";
+import { authorizeMachine, createSessionChallenge, revokeDeviceToken, startMachineSession } from "./machines";
 import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from "./pages";
 import { prefsFor, SKILL_OF_PATH } from "./prefs";
-import { devSessionCookie, endSession, hasSession, readDeviceToken } from "./session";
+import { devSessionCookie, endSession, hasSession } from "./session";
 import { approveSignInRequest, claimSignInRequest, createSignInRequest, openSignInRequest } from "./sign-in-requests";
-import { json, sha256Bytes, sha256Hex } from "./util";
+import { json, sha256Bytes } from "./util";
 
 export { Hub } from "./hub";
 
@@ -18,8 +18,9 @@ export { Hub } from "./hub";
  * The service behind skill-sync: a file index in D1, file contents in R2 addressed by hash.
  *
  * MCP clients authenticate to the hub with separate scoped credentials. A browser proves a passkey, which opens a session for itself and
- * approves a machine's sign-in request; the machine's daemon claims its device token (`sign-in-requests.ts`) and
- * presents it on every request. The daemon cannot do a passkey ceremony — it may have no browser, and nobody is
+ * approves a machine's sign-in request; the machine's daemon claims its device token (`sign-in-requests.ts`), starts
+ * a session with it by signing a challenge with its Jive machine key (`machines.ts`), and presents the session's token on
+ * every other request. The daemon cannot do a passkey ceremony — it may have no browser, and nobody is
  * watching it — which is the whole reason the exchange exists. Live connections (daemons and dashboards) go to the `Hub` Durable Object.
  */
 
@@ -89,22 +90,23 @@ export default {
         return figures === undefined ? json({ error: "no figures reported for that machine and workflow" }, 404) : json(figures);
       }
 
-      // Checks the token itself: it is how a token from before machine keys is bound to one, which `authorized` refuses until then.
-      if (method === "POST" && path === "/cli/machine-key") return await registerMachineKey(request, env);
+      // These take the device token, which does nothing else: it starts sessions, and signing out revokes it.
+      if (method === "POST" && path === "/cli/session-challenges") return await createSessionChallenge(request, env);
+      if (method === "POST" && path === "/cli/sessions") return await startMachineSession(request, env);
+      if (method === "DELETE" && path === "/cli/token") return await revokeToken(request, env);
       const caller = await authorizeMachine(request, env);
       if (caller.kind === "unauthorized") return json({ error: "unauthorized" }, 401);
       if (caller.kind === "refused") return json({ error: caller.error }, caller.status);
       if (caller.kind === "anotherMachine") return json(caller.refusal, MACHINE_MISMATCH_STATUS);
       const { machineKey } = caller;
 
-      if (method === "GET" && path === "/daemon") return await toHub(env, request, "daemon", machineKey);
+      if (method === "GET" && path === "/daemon") return await toHub(env, request, "daemon", { machineKey, deviceHash: caller.deviceHash });
       if (method === "POST" && path === "/folders") return await registerFolders(request, env, machineKey);
       if (method === "GET" && path === "/files") return await listFiles(url, env);
       if (method === "GET" && path === "/skills") return await listSkills(env);
       if (method === "PUT" && path.startsWith("/skills/")) return await addSkill(path, env);
       if (method === "GET" && path.startsWith("/content/")) return await getContent(path, env);
       if (method === "PUT" && path === "/files") return await putFile(request, env, machineKey);
-      if (method === "DELETE" && path === "/cli/token") return await revokeToken(request, env);
       return json({ error: "not found" }, 404);
     } catch (cause) {
       return json({ error: cause instanceof Error ? cause.message : String(cause) }, 500);
@@ -125,11 +127,20 @@ async function refreshDashboards(env: Env, tables: ReadonlyArray<SnapshotTable>)
   await hub(env).fetch("https://hub/refresh", { method: "POST", body: JSON.stringify({ tables }) });
 }
 
-async function toHub(env: Env, request: Request, kind: "daemon" | "dashboard", machineKey?: string): Promise<Response> {
+/**
+ * Hands a WebSocket to the hub. A daemon's carries its machine and the hash of the device token its session started
+ * from, which MCP and comment routes are bound to; both are set here, over anything the request sent.
+ */
+async function toHub(env: Env, request: Request, kind: "daemon" | "dashboard", daemon?: { readonly machineKey: string; readonly deviceHash: string }): Promise<Response> {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json({ error: "expected a WebSocket" }, 426);
   const headers = new Headers(request.headers);
   headers.set("x-hub-kind", kind);
-  if (machineKey !== undefined) headers.set("x-hub-machine-key", machineKey);
+  headers.delete("x-hub-machine-key");
+  headers.delete("x-hub-device-hash");
+  if (daemon !== undefined) {
+    headers.set("x-hub-machine-key", daemon.machineKey);
+    headers.set("x-hub-device-hash", daemon.deviceHash);
+  }
   return await hub(env).fetch(new Request("https://hub/connect", { headers }));
 }
 
@@ -181,7 +192,8 @@ async function registerFolders(request: Request, env: Env, machineKey: string): 
 async function listFiles(url: URL, env: Env): Promise<Response> {
   const since = Number(url.searchParams.get("since") ?? 0);
   const { results } = await env.DB
-    .prepare(`SELECT files.path, files.hash, files.seq, files.edited_at, machines.id AS updated_by_id
+    .prepare(`SELECT files.path, files.hash, files.seq, files.edited_at,
+                    CASE WHEN machines.needs_id = 0 THEN machines.id ELSE 'a machine with no ID' END AS updated_by_id
              FROM files JOIN machines ON machines.key = files.updated_by_key WHERE files.seq > ? ORDER BY files.seq ASC LIMIT 500`)
     .bind(Number.isFinite(since) ? since : 0).all<FileRow>();
 
@@ -342,15 +354,13 @@ async function markSkill(env: Env, skill: string): Promise<void> {
 }
 
 /**
- * Revokes the token the caller presented.
+ * Revokes the device token the caller presented, with every session it started (`revokeDeviceToken`).
  *
  * Deleting the local file is not revocation: a token copied off a machine before it was decommissioned
  * would otherwise keep working forever, and nothing here would ever notice.
  */
 async function revokeToken(request: Request, env: Env): Promise<Response> {
-  const presented = readDeviceToken(request) ?? "";
-  await env.DB.prepare("DELETE FROM device_tokens WHERE token_hash = ?")
-    .bind(await sha256Hex(presented)).run();
+  if (!(await revokeDeviceToken(request, env))) return json({ error: "unauthorized" }, 401);
   await refreshDashboards(env, ["device_tokens"]);
   return json({ ok: true });
 }

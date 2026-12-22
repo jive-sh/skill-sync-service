@@ -268,7 +268,10 @@ const fileList = (files, synced) => el("ul", { class: "files" }, ...files.map((f
       file.hash.slice(0, 8)) : null,
     tone === " differs" ? el("span", { class: "warn small" }, " differs from synced") : null);
 }));
-const nameOf = (machine) => snapshot.machineIds[machine] ?? machine;
+// People see a machine by its ID, never its key: a machine with no ID (or none the snapshot names) reads "No ID".
+const NO_ID = "No ID";
+const nameOf = (machine) => snapshot?.machineIds[machine] ?? NO_ID;
+const idOf = (machine) => machine.id ?? NO_ID;
 /**
  * A synced folder written from its machine's home. Every folder is "<home>/.<agent home>/skills" by
  * construction (".claude…" or ".agents"), so the home is whatever precedes those two segments: no
@@ -556,7 +559,7 @@ function discordBotRow(machine) {
           el("p", { class: "small" }, "When someone settles a conversation after Done, the bot deletes its own thread and the channel message that started it. The bot can read and reply without either permission."),
           el("p", { class: "small" }, "Manage Threads also lets the bot view private threads and delete other threads. Manage Messages lets it delete other people’s messages. If the bot is already installed, grant both only in watched parent channels where you want this cleanup.")),
       ];
-  const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "paste the bot's token", "aria-label": "Discord bot token for " + machine.id });
+  const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono", placeholder: "paste the bot's token", "aria-label": "Discord bot token for " + idOf(machine) });
   input.value = tokenDrafts.get(machine.key) ?? "";
   input.disabled = !machine.online || bot === null;
   input.oninput = () => { tokenDrafts.set(machine.key, input.value); };
@@ -593,7 +596,7 @@ function slackBotRow(machine) {
   const draft = slackDrafts.get(slackConnection) ?? { botToken: "", userToken: "" };
   const field = (name, label) => {
     const input = el("input", { type: "password", autocomplete: "off", spellcheck: "false", class: "mono",
-      placeholder: label, "aria-label": "Slack " + label + " for " + machine.id });
+      placeholder: label, "aria-label": "Slack " + label + " for " + idOf(machine) });
     input.value = draft[name];
     input.disabled = disabled;
     input.oninput = () => { draft[name] = input.value; slackDrafts.set(slackConnection, draft); };
@@ -632,10 +635,10 @@ function slackBotRow(machine) {
 function machineName(machine) {
   const refusal = renameRefusals.get(machine.key);
   if (editing !== machine.key) {
-    return [machine.id,
-      el("button", { class: "rename", onclick: () => { editing = machine.key; draft = machine.id; render(); } }, "Rename")];
+    return [idOf(machine),
+      el("button", { class: "rename", onclick: () => { editing = machine.key; draft = machine.id ?? ""; render(); } }, "Rename")];
   }
-  const input = el("input", { value: draft, class: "mono", "aria-label": "New ID for " + machine.id });
+  const input = el("input", { value: draft, class: "mono", "aria-label": "New ID for " + idOf(machine) });
   const save = () => {
     renameRefusals.delete(machine.key);
     socket?.send(JSON.stringify({ type: "renameMachine", machineKey: machine.key, id: input.value.trim() }));
@@ -667,7 +670,8 @@ const refinementListeners = new Set();
 const refinementChanged = () => { for (const listener of refinementListeners) listener(); };
 /** What the Skill refinement tab (/refinement.js) reads; it holds no connection of its own. */
 window.skillSyncRefinement = {
-  current: () => ({ refinements: [...refinements.values()].sort((a, b) => nameOf(a.machineKey).localeCompare(nameOf(b.machineKey))), machines: snapshot?.machines ?? [] }),
+  current: () => ({ refinements: [...refinements.values()].sort((a, b) => nameOf(a.machineKey).localeCompare(nameOf(b.machineKey))),
+    machines: snapshot?.machines ?? [], machineIds: snapshot?.machineIds ?? {} }),
   subscribe: (listener) => { refinementListeners.add(listener); return () => refinementListeners.delete(listener); },
   setLimit: async (machine, change) => {
     if (socket?.readyState !== WebSocket.OPEN) throw new Error("this page is not connected; it reconnects by itself");
