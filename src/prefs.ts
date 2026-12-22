@@ -1,4 +1,6 @@
 import type { FolderPrefs } from "@jive-sh/skill-sync";
+import { Query } from "effect-qb";
+import { folders, rows, syncedSkills } from "./database";
 import type { Env } from "./env";
 
 /**
@@ -9,13 +11,12 @@ import type { Env } from "./env";
  * so the two can never disagree about what a checkbox means.
  */
 export async function prefsFor(env: Env, machineKey: string): Promise<FolderPrefs[]> {
-  const [folders, list] = await env.DB.batch([
-    env.DB.prepare("SELECT path FROM folders WHERE machine_key = ? AND enabled = 1 ORDER BY path").bind(machineKey),
-    env.DB.prepare("SELECT skill FROM synced_skills ORDER BY skill"),
+  const [enabled, list] = await Promise.all([
+    rows(env.DB, Query.select({ path: folders.path }).pipe(
+      Query.from(folders), Query.where(Query.and(Query.eq(folders.machine_key, machineKey), Query.eq(folders.enabled, 1))),
+      Query.orderBy(folders.path))),
+    rows(env.DB, Query.select({ skill: syncedSkills.skill }).pipe(Query.from(syncedSkills), Query.orderBy(syncedSkills.skill))),
   ]);
-  const skills = ((list?.results ?? []) as { skill: string }[]).map((row) => row.skill);
-  return ((folders?.results ?? []) as { path: string }[]).map((row) => ({ path: row.path, skills }));
+  const skills = list.map((row) => row.skill);
+  return enabled.map((row) => ({ path: row.path, skills }));
 }
-
-/** SQL for a file's skill: its first path segment. Must agree with `skillOf` in @jive-sh/skill-sync. */
-export const SKILL_OF_PATH = "CASE WHEN instr(path, '/') > 0 THEN substr(path, 1, instr(path, '/') - 1) ELSE path END";

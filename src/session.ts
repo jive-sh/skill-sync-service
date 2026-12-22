@@ -1,3 +1,5 @@
+import { Query } from "effect-qb";
+import { firstRow, rows, sessions } from "./database";
 import type { Env } from "./env";
 import { sha256Hex } from "./util";
 
@@ -15,9 +17,8 @@ const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 export async function createSession(env: Env): Promise<string> {
   const token = randomToken();
   const now = Date.now();
-  await env.DB.prepare("INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)")
-    .bind(await sha256Hex(token), now, now + SESSION_MS).run();
-  await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now).run();
+  await rows(env.DB, Query.insert(sessions, { token_hash: await sha256Hex(token), created_at: now, expires_at: now + SESSION_MS }));
+  await rows(env.DB, Query.delete(sessions).pipe(Query.where(Query.lt(sessions.expires_at, now))));
   return cookie(token, SESSION_MS / 1000);
 }
 
@@ -26,16 +27,16 @@ export async function hasSession(request: Request, env: Env): Promise<boolean> {
   if (token === undefined) return false;
   // Local development only: `.dev.vars` sets DEV_TOKEN, a deployment never does.
   if (env.DEV_TOKEN && token === env.DEV_TOKEN) return true;
-  const row = await env.DB.prepare("SELECT expires_at FROM sessions WHERE token_hash = ?")
-    .bind(await sha256Hex(token)).first<{ expires_at: number }>();
-  return row !== null && row.expires_at > Date.now();
+  const row = await firstRow(env.DB, Query.select({ expires_at: sessions.expires_at }).pipe(
+    Query.from(sessions), Query.where(Query.eq(sessions.token_hash, await sha256Hex(token)))));
+  return row !== undefined && row.expires_at > Date.now();
 }
 
 /** Returns the cookie header that clears the session in the browser. */
 export async function endSession(request: Request, env: Env): Promise<string> {
   const token = readCookie(request);
   if (token !== undefined) {
-    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256Hex(token)).run();
+    await rows(env.DB, Query.delete(sessions).pipe(Query.where(Query.eq(sessions.token_hash, await sha256Hex(token)))));
   }
   return cookie("", 0);
 }

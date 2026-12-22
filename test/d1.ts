@@ -45,6 +45,25 @@ class Statement {
   }
 }
 
+/**
+ * The part of a Durable Object's `storage.sql` the service uses, over `db`: `exec` with its rows as arrays (`raw`) and
+ * their column names, which @effect/sql-sqlite-do reads, and as objects (`toArray`).
+ */
+export function storageSql(db: Database) {
+  return {
+    exec: (sql: string, ...params: SQLQueryBindings[]) => {
+      const query = db.query(sql);
+      const rows = (query.values(...params) ?? []) as unknown[][];
+      const columnNames = query.columnNames;
+      return {
+        columnNames,
+        raw: () => rows[Symbol.iterator](),
+        toArray: () => rows.map((row) => Object.fromEntries(columnNames.map((name, index) => [name, row[index]]))),
+      };
+    },
+  };
+}
+
 /** The part of D1's API the service uses, over `db`. A batch runs in one transaction and rolls back whole, as D1's does. */
 export function d1(db: Database) {
   return {

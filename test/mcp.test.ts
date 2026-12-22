@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { WorkflowHub } from "../src/mcp";
 import { renameMachine } from "../src/machines";
 import { sha256Hex } from "../src/util";
-import { d1, migratedDatabase } from "./d1";
+import { d1, migratedDatabase, storageSql } from "./d1";
 
 const host = "https://skill-sync.example";
 const machine = "computer-1";
@@ -19,7 +19,7 @@ async function setup() {
   const DB = d1(db);
   const connections: ReturnType<typeof socket>[] = [];
   const ctx = {
-    storage: { sql: { exec: (sql: string, ...args: string[]) => { const rows = db.query(sql).all(...args); return { toArray: () => rows }; } } },
+    storage: { sql: storageSql(db) },
     getWebSockets: (tag: string) => connections.filter(s => tag === "daemon" || tag === "machine:" + s.owner.machineKey),
   };
   const hub = new WorkflowHub(ctx as never, { DB } as never, 100);

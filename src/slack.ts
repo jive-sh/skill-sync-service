@@ -1,4 +1,6 @@
 import { isSlackTokens, type DashboardMessage, type HubToDaemon, type MachineView, type SlackBot } from "@jive-sh/skill-sync";
+import { Query } from "effect-qb";
+import { deviceTokens, firstRow, sessions } from "./database";
 import type { Attachment } from "./hub";
 
 /** Only these fields may outlive a daemon message. Never include a credential in a dashboard snapshot. */
@@ -59,9 +61,10 @@ export async function forwardSlackTokens(input: {
   if (change.slackConnection !== target.device.connection) return stale;
   // Check both original sign-ins in one read. Neither a machine key nor a replacement token proves ownership.
   try {
-    const session = await db.prepare(`SELECT s.expires_at FROM sessions s JOIN device_tokens d ON d.token_hash = ?
-                                       WHERE s.token_hash = ? AND d.machine_key = ?`)
-      .bind(target.device.deviceHash, sender.sessionHash, change.machineKey).first<{ expires_at: number }>();
+    const session = await firstRow(db, Query.select({ expires_at: sessions.expires_at }).pipe(
+      Query.from(sessions),
+      Query.innerJoin(deviceTokens, Query.eq(deviceTokens.token_hash, target.device.deviceHash)),
+      Query.where(Query.and(Query.eq(sessions.token_hash, sender.sessionHash), Query.eq(deviceTokens.machine_key, change.machineKey)))));
     if (!session || !(session.expires_at > Date.now())) return "Check that the dashboard and computer are still signed in.";
   } catch {
     return "Could not verify both sign-ins. No tokens were sent.";

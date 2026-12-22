@@ -8,6 +8,7 @@ import { routes, scope } from "../src/comments/events";
 import { reconcile } from "../src/comments/reconcile";
 import { MAX_WEBHOOK_BYTES, webhook } from "../src/comments/webhooks";
 import { sha256Hex } from "../src/util";
+import { storageSql } from "./d1";
 
 const route = { id: "room", organization: "org", deviceHash: "a".repeat(64), platform: "slack",
   secret: "test signing key", appId: "APP", tenant: "TEAM", resource: "CHANNEL", botToken: "never-forward" } as const;
@@ -255,14 +256,12 @@ function outbox(db: Database) {
   let current = { ...device, connection: "first" };
   const socket = { readyState: 1, deserializeAttachment: () => current, send: (event: string) => sent.push(event) };
   let valid = true;
-  const storage = { getAlarm: async () => 1, sql: { exec(sql: string, ...args: string[]) {
-    const q = db.query(sql);
-    if (sql.startsWith("SELECT")) return { toArray: () => q.all(...args) };
-    return { rowsWritten: q.run(...args).changes };
-  } } };
+  const storage = { getAlarm: async () => 1, sql: storageSql(db) };
   const hub = () => new CommentDelivery({ storage, getWebSockets: () => [socket] } as never, {
     COMMENT_SOURCES: JSON.stringify([route]),
-    DB: { prepare: () => ({ bind: (hash: string, machineKey: string) => ({ first: async () => valid && hash === route.deviceHash && machineKey === device.machineKey ? {} : null }) }) },
+    // The device-token check, as D1Client runs it: its rows, from `all`.
+    DB: { prepare: () => ({ bind: (hash: string, machineKey: string) => ({ all: async () => ({
+      results: valid && hash === route.deviceHash && machineKey === device.machineKey ? [{ token_hash: hash }] : [] }) }) }) },
   } as never);
   return { hub, sent, socket, connect: (connection: string) => current = { ...device, connection }, authorize: (allow: boolean) => { valid = allow; } };
 }

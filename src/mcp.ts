@@ -2,8 +2,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import { SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
+import { Schema } from "effect";
 import { z } from "zod";
 import { formatWorkflowId, isWorkflowSlug, parseWorkflowId, slugOf } from "@jive-sh/skill-sync";
+import { Query } from "effect-qb";
+import { batch, deviceTokens, firstRow, machines, mcpClients, mcpClientWorkflows, rows, storageRows, workflowCatalogs } from "./database";
 import type { Env } from "./env";
 import type { Attachment } from "./hub";
 import { hasSession, randomToken } from "./session";
@@ -22,6 +25,7 @@ const edit = z.discriminatedUnion("action", [
     workflows: z.array(workflow).min(1).max(128) }),
 ]);
 type Grant = { id: string; access: z.infer<typeof access> };
+const isAccess = Schema.is(Schema.Literals(["read", "approval", "direct"]));
 /** A client's workflow, stored by machine key: a rename of the machine changes the ID shown, never the binding. */
 type Binding = { machine_key: string; workflow: string; device_hash: string };
 type Operation = "describe" | "listTasks" | "getTask" | "submitEvent";
@@ -45,7 +49,7 @@ export class WorkflowHub {
   private readonly pending = new Map<string, { connection: string; finish(result: Result): void }>();
 
   constructor(private readonly ctx: DurableObjectState, private readonly env: Env, private readonly timeout = 25000) {
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS workflow_catalogs (connection TEXT PRIMARY KEY, entries TEXT NOT NULL)");
+    storageRows(ctx.storage.sql, Query.createTable(workflowCatalogs, { ifNotExists: true }));
   }
 
   receive(device: Device, message: unknown) {
@@ -54,8 +58,8 @@ export class WorkflowHub {
       const parsed = catalog.safeParse("workflows" in message && bytes.encode(JSON.stringify(message)).length <= maxSize ? message.workflows : undefined);
       const entries = parsed.success ? parsed.data : [];
       const valid = new Set(entries.map(e => e.workflow)).size === entries.length && entries.every(e => e.workflow === slugOf(e.name));
-      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO workflow_catalogs VALUES(?,?)", device.connection,
-        valid ? JSON.stringify(entries) : "[]");
+      storageRows(this.ctx.storage.sql, Query.upsert(workflowCatalogs, { connection: device.connection, entries: valid ? JSON.stringify(entries) : "[]" },
+        ["connection"], { entries: Query.excluded(workflowCatalogs.entries) }));
       return true;
     }
     if (message.type !== "workflowResult" || !("id" in message) || typeof message.id !== "string") return false;
@@ -68,7 +72,7 @@ export class WorkflowHub {
   }
 
   disconnected(device: Device) {
-    this.ctx.storage.sql.exec("DELETE FROM workflow_catalogs WHERE connection=?", device.connection);
+    storageRows(this.ctx.storage.sql, Query.delete(workflowCatalogs).pipe(Query.where(Query.eq(workflowCatalogs.connection, device.connection))));
     for (const item of this.pending.values()) if (item.connection === device.connection) item.finish(failed(interrupted));
   }
 
@@ -79,7 +83,8 @@ export class WorkflowHub {
       if (sockets.length !== 1) return [];
       const socket = sockets[0]!;
       const device = socket.deserializeAttachment() as Device;
-      const row = this.ctx.storage.sql.exec<{ entries: string }>("SELECT entries FROM workflow_catalogs WHERE connection=?", device.connection).toArray()[0];
+      const row = storageRows(this.ctx.storage.sql, Query.select({ entries: workflowCatalogs.entries }).pipe(
+        Query.from(workflowCatalogs), Query.where(Query.eq(workflowCatalogs.connection, device.connection))))[0];
       const entries: Entry[] = row ? JSON.parse(row.entries) : [];
       return entries.map(entry => ({ socket, device, entry }));
     });
@@ -88,13 +93,16 @@ export class WorkflowHub {
   /** Recheck device sign-ins even for authenticated WebSockets, which can outlive logout. */
   private async routes(grant?: Grant) {
     // Check the grant here too: a client may have been revoked while its HTTP body was arriving.
-    const [signedIn, bound] = await this.env.DB.batch([
-      this.env.DB.prepare(`SELECT d.machine_key, d.token_hash, m.id AS machine_id FROM device_tokens d JOIN machines m ON m.key = d.machine_key
-                           WHERE ?1 IS NULL OR EXISTS(SELECT 1 FROM mcp_clients WHERE id=?1)`).bind(grant?.id ?? null),
-      this.env.DB.prepare("SELECT machine_key, workflow, device_hash FROM mcp_client_workflows WHERE client_id=?").bind(grant?.id ?? null),
-    ]);
-    const tokens = (signedIn?.results ?? []) as { machine_key: string; token_hash: string; machine_id: string }[];
-    const bindings = grant && (bound?.results ?? []) as Binding[];
+    const signedIn = Query.select({ machine_key: deviceTokens.machine_key, token_hash: deviceTokens.token_hash, machine_id: machines.id }).pipe(
+      Query.from(deviceTokens), Query.innerJoin(machines, Query.eq(machines.key, deviceTokens.machine_key)));
+    const [tokens, bindings]: [ReadonlyArray<{ machine_key: string; token_hash: string; machine_id: string }>, ReadonlyArray<Binding> | undefined] = grant === undefined
+      ? [await rows(this.env.DB, signedIn), undefined]
+      : await Promise.all([
+        rows(this.env.DB, signedIn.pipe(Query.where(Query.exists(Query.select({ id: mcpClients.id }).pipe(
+          Query.from(mcpClients), Query.where(Query.eq(mcpClients.id, grant.id))))))),
+        rows(this.env.DB, Query.select({
+          machine_key: mcpClientWorkflows.machine_key, workflow: mcpClientWorkflows.workflow, device_hash: mcpClientWorkflows.device_hash,
+        }).pipe(Query.from(mcpClientWorkflows), Query.where(Query.eq(mcpClientWorkflows.client_id, grant.id))))]);
     // A machine has one connection here (`online`) and a catalogue names each workflow once, so the key and slug pick one
     // daemon; the ID shown is the machine's ID now, looked up by key, so a rename never moves a request elsewhere.
     return this.online().flatMap(({ socket, device, entry }) => {
@@ -111,14 +119,17 @@ export class WorkflowHub {
     if (!(await hasSession(request, this.env))) return envelope({ error: "Sign in again" }, 401);
     const db = this.env.DB;
     if (request.method === "GET") {
-      const [clients, bound] = await db.batch([
-        db.prepare("SELECT id,name,access,created_at FROM mcp_clients ORDER BY created_at DESC"),
-        db.prepare("SELECT w.client_id, m.id AS machine_id, w.workflow FROM mcp_client_workflows w JOIN machines m ON m.key = w.machine_key WHERE m.needs_id = 0 ORDER BY m.id, w.workflow"),
+      const [clients, bound] = await Promise.all([
+        rows(db, Query.select({ id: mcpClients.id, name: mcpClients.name, access: mcpClients.access, created_at: mcpClients.created_at }).pipe(
+          Query.from(mcpClients), Query.orderBy(mcpClients.created_at, "desc"))),
+        rows(db, Query.select({ client_id: mcpClientWorkflows.client_id, machine_id: machines.id, workflow: mcpClientWorkflows.workflow }).pipe(
+          Query.from(mcpClientWorkflows), Query.innerJoin(machines, Query.eq(machines.key, mcpClientWorkflows.machine_key)),
+          Query.where(Query.eq(machines.needs_id, 0)), Query.orderBy(machines.id), Query.orderBy(mcpClientWorkflows.workflow))),
       ]);
-      const workflowsOf = Map.groupBy((bound?.results ?? []) as { client_id: string; machine_id: string; workflow: string }[], row => row.client_id);
+      const workflowsOf = Map.groupBy(bound, row => row.client_id);
       return envelope({
         workflows: (await this.routes()).map(r => r.view),
-        clients: ((clients?.results ?? []) as (Grant & { name: string; created_at: number })[]).map(client => ({
+        clients: clients.map(client => ({
           ...client, workflows: (workflowsOf.get(client.id) ?? []).map(row => formatWorkflowId({ machineId: row.machine_id, workflow: row.workflow })),
         })),
       });
@@ -129,7 +140,7 @@ export class WorkflowHub {
     if (!action.success) return envelope({ error: "Choose a client name, access level and workflows" }, 400);
     const data = action.data;
     if (data.action === "revoke") {
-      await db.prepare("DELETE FROM mcp_clients WHERE id=?").bind(data.id).run();
+      await rows(db, Query.delete(mcpClients).pipe(Query.where(Query.eq(mcpClients.id, data.id))));
       return envelope({ revoked: data.id });
     }
     const routes = await this.routes();
@@ -142,11 +153,9 @@ export class WorkflowHub {
     }
     const token = "ssmcp_" + randomToken();
     const clientId = crypto.randomUUID();
-    await db.batch([
-      db.prepare("INSERT INTO mcp_clients(id,token_hash,name,access,created_at) VALUES(?,?,?,?,?)")
-        .bind(clientId, await sha256Hex(token), data.name, data.access, Date.now()),
-      ...bindings.map(b => db.prepare("INSERT INTO mcp_client_workflows(client_id,machine_key,workflow,device_hash) VALUES(?,?,?,?)")
-        .bind(clientId, b.machine_key, b.workflow, b.device_hash)),
+    await batch(db, [
+      Query.insert(mcpClients, { id: clientId, token_hash: await sha256Hex(token), name: data.name, access: data.access, created_at: Date.now() }),
+      ...bindings.map(b => Query.insert(mcpClientWorkflows, { client_id: clientId, machine_key: b.machine_key, workflow: b.workflow, device_hash: b.device_hash })),
     ]);
     return envelope({ id: clientId, token }, 201);
   }
@@ -184,8 +193,10 @@ export class WorkflowHub {
     const origin = request.headers.get("origin");
     if (origin !== null && origin !== new URL(request.url).origin) return new Response(null, { status: 403 });
     const bearer = /^Bearer (ssmcp_[0-9a-f]{64})$/i.exec(request.headers.get("authorization") ?? "");
-    const grant = bearer && await this.env.DB.prepare("SELECT id,access FROM mcp_clients WHERE token_hash=?")
-      .bind(await sha256Hex(bearer[1]!)).first<Grant>();
+    const client = bearer && await firstRow(this.env.DB, Query.select({ id: mcpClients.id, access: mcpClients.access }).pipe(
+      Query.from(mcpClients), Query.where(Query.eq(mcpClients.token_hash, await sha256Hex(bearer[1]!)))));
+    // Stored only from a validated issue request, so a level outside the three is a corrupt row, and refused.
+    const grant: Grant | undefined = client && isAccess(client.access) ? { id: client.id, access: client.access } : undefined;
     if (!grant) return new Response(null, { status: 401, headers: { "www-authenticate": 'Bearer realm="skill-sync"' } });
     if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
     const version = request.headers.get("mcp-protocol-version");

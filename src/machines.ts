@@ -3,6 +3,8 @@ import {
   MACHINE_NEEDS_ID_ERROR, machineSessionMessage, SESSION_ENDED_ERROR, UPGRADE_REQUIRED_ERROR, UPGRADE_REQUIRED_STATUS,
   type MachineMismatch, type MachineSession, type MachineSessionRequest, type SessionChallenge,
 } from "@jive-sh/skill-sync";
+import { Query } from "effect-qb";
+import { batch, deviceTokens, firstRow, machineKeys, machines, machineSessions, rows, sessionChallenges } from "./database";
 import type { Env } from "./env";
 import { randomToken, readDeviceToken } from "./session";
 import { json, sha256Hex } from "./util";
@@ -60,21 +62,23 @@ function fromBase64Url(value: string): ArrayBuffer {
 
 /** The machine's ID, or undefined for no such machine or one that has no ID yet (`needs_id`). */
 export async function machineIdOf(env: Env, key: string): Promise<string | undefined> {
-  const row = await env.DB.prepare("SELECT id FROM machines WHERE key = ? AND needs_id = 0").bind(key).first<{ id: string }>();
+  const row = await firstRow(env.DB, Query.select({ id: machines.id }).pipe(
+    Query.from(machines), Query.where(Query.and(Query.eq(machines.key, key), Query.eq(machines.needs_id, 0)))));
   return row?.id;
 }
 
 export async function machineKeyOf(env: Env, id: string): Promise<string | undefined> {
-  const row = await env.DB.prepare("SELECT key FROM machines WHERE id = ? AND needs_id = 0").bind(id).first<{ key: string }>();
+  const row = await firstRow(env.DB, Query.select({ key: machines.key }).pipe(
+    Query.from(machines), Query.where(Query.and(Query.eq(machines.id, id), Query.eq(machines.needs_id, 0)))));
   return row?.key;
 }
 
 /** The device token the request carries, as its row: the token a sign-in gave, which only starts sessions. */
-async function deviceTokenOf(request: Request, env: Env): Promise<{ readonly token_hash: string; readonly machine_key: string } | null> {
+async function deviceTokenOf(request: Request, env: Env): Promise<{ readonly token_hash: string; readonly machine_key: string } | undefined> {
   const presented = readDeviceToken(request);
-  if (!presented) return null;
-  return await env.DB.prepare("SELECT token_hash, machine_key FROM device_tokens WHERE token_hash = ?")
-    .bind(await sha256Hex(presented)).first<{ token_hash: string; machine_key: string }>();
+  if (!presented) return undefined;
+  return await firstRow(env.DB, Query.select({ token_hash: deviceTokens.token_hash, machine_key: deviceTokens.machine_key }).pipe(
+    Query.from(deviceTokens), Query.where(Query.eq(deviceTokens.token_hash, await sha256Hex(presented)))));
 }
 
 /** The refusal of a token issued to another machine than the one whose key the request names. */
@@ -86,10 +90,11 @@ async function anotherMachine(env: Env, tokenKey: string): Promise<MachineMismat
 /** `POST /cli/session-challenges`, with the device token: a challenge for the machine key to sign (`SessionChallenge`). */
 export async function createSessionChallenge(request: Request, env: Env): Promise<Response> {
   const device = await deviceTokenOf(request, env);
-  if (device === null) return json({ error: "unauthorized" }, 401);
+  if (device === undefined) return json({ error: "unauthorized" }, 401);
   const challenge = randomToken();
-  await env.DB.prepare("INSERT INTO session_challenges (challenge_hash, token_hash, expires_at) VALUES (?, ?, ?)")
-    .bind(await sha256Hex(challenge), device.token_hash, Date.now() + CHALLENGE_TTL_MS).run();
+  await rows(env.DB, Query.insert(sessionChallenges, {
+    challenge_hash: await sha256Hex(challenge), token_hash: device.token_hash, expires_at: Date.now() + CHALLENGE_TTL_MS,
+  }));
   const answer: SessionChallenge = { challenge };
   return json(answer);
 }
@@ -103,15 +108,18 @@ export async function createSessionChallenge(request: Request, env: Env): Promis
  */
 export async function startMachineSession(request: Request, env: Env): Promise<Response> {
   const device = await deviceTokenOf(request, env);
-  if (device === null) return json({ error: "unauthorized" }, 401);
+  if (device === undefined) return json({ error: "unauthorized" }, 401);
   const key = request.headers.get(MACHINE_KEY_HEADER);
   if (key === null || !isMachineKey(key)) return json({ error: UPGRADE_REQUIRED_ERROR }, UPGRADE_REQUIRED_STATUS);
   const body = await request.json().catch(() => ({})) as Partial<Record<keyof MachineSessionRequest, unknown>>;
   if (typeof body.challenge !== "string" || typeof body.signature !== "string") return json({ error: "challenge and signature are required" }, 400);
   const now = Date.now();
-  const used = await env.DB.prepare("DELETE FROM session_challenges WHERE challenge_hash = ? AND token_hash = ? RETURNING expires_at")
-    .bind(await sha256Hex(body.challenge), device.token_hash).first<{ expires_at: number }>();
-  if (used === null || used.expires_at < now) return json({ error: "the challenge expired or was already used: start the session again" }, 400);
+  const used = await firstRow(env.DB, Query.delete(sessionChallenges).pipe(
+    Query.where(Query.and(
+      Query.eq(sessionChallenges.challenge_hash, await sha256Hex(body.challenge)),
+      Query.eq(sessionChallenges.token_hash, device.token_hash))),
+    Query.returning({ expires_at: sessionChallenges.expires_at })));
+  if (used === undefined || used.expires_at < now) return json({ error: "the challenge expired or was already used: start the session again" }, 400);
   const message = machineSessionMessage(body.challenge);
   if (!(await verifyMachineSignature({ key, message, signature: body.signature }))) {
     return json({ error: "the signature is not this computer's Jive machine key's signature of the challenge" }, 400);
@@ -123,24 +131,25 @@ export async function startMachineSession(request: Request, env: Env): Promise<R
       typeof retired?.key === "string" && typeof retired.signature === "string" && retired.key === device.machine_key
       && await verifyRetiredKeySignature({ key: retired.key, message, signature: retired.signature }));
     if (!proven) return json(await anotherMachine(env, device.machine_key), MACHINE_MISMATCH_STATUS);
-    const holder = await env.DB.prepare("SELECT id FROM machines WHERE key = ?").bind(key).first<{ id: string }>();
-    if (holder !== null) {
+    const holder = await machineOf(env, key);
+    if (holder !== undefined) {
       return json({ error: `this computer's Jive machine key already signed in as "${holder.id}": run \`skill-sync logout\`, then \`skill-sync login\`` }, 409);
     }
-    await env.DB.prepare("UPDATE machines SET key = ? WHERE key = ?").bind(key, device.machine_key).run();
+    await rows(env.DB, Query.update(machineKeys, { key }).pipe(Query.where(Query.eq(machineKeys.key, device.machine_key))));
   }
 
-  const machine = await env.DB.prepare("SELECT id, needs_id FROM machines WHERE key = ?").bind(key).first<{ id: string; needs_id: number }>();
-  if (machine === null) return json({ error: "unauthorized" }, 401);
+  const machine = await machineOf(env, key);
+  if (machine === undefined) return json({ error: "unauthorized" }, 401);
   if (machine.needs_id !== 0) return json({ error: MACHINE_NEEDS_ID_ERROR }, 409);
   const sessionToken = randomToken();
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM session_challenges WHERE expires_at < ?").bind(now),
-    env.DB.prepare("DELETE FROM machine_sessions WHERE token_hash = ? AND ended_at < ?").bind(device.token_hash, now - ENDED_SESSION_KEPT_MS),
-    env.DB.prepare("UPDATE machine_sessions SET ended_at = ? WHERE token_hash = ? AND ended_at IS NULL").bind(now, device.token_hash),
-    env.DB.prepare("INSERT INTO machine_sessions (session_hash, token_hash, created_at) VALUES (?, ?, ?)")
-      .bind(await sha256Hex(sessionToken), device.token_hash, now),
-    env.DB.prepare("UPDATE device_tokens SET last_seen = ? WHERE token_hash = ?").bind(now, device.token_hash),
+  await batch(env.DB, [
+    Query.delete(sessionChallenges).pipe(Query.where(Query.lt(sessionChallenges.expires_at, now))),
+    Query.delete(machineSessions).pipe(Query.where(Query.and(
+      Query.eq(machineSessions.token_hash, device.token_hash), Query.lt(machineSessions.ended_at, now - ENDED_SESSION_KEPT_MS)))),
+    Query.update(machineSessions, { ended_at: now }).pipe(Query.where(Query.and(
+      Query.eq(machineSessions.token_hash, device.token_hash), Query.isNull(machineSessions.ended_at)))),
+    Query.insert(machineSessions, { session_hash: await sha256Hex(sessionToken), token_hash: device.token_hash, created_at: now }),
+    Query.update(deviceTokens, { last_seen: now }).pipe(Query.where(Query.eq(deviceTokens.token_hash, device.token_hash))),
   ]);
   const session: MachineSession = { id: machine.id, sessionToken };
   return json(session);
@@ -153,8 +162,16 @@ export async function startMachineSession(request: Request, env: Env): Promise<R
 export async function revokeDeviceToken(request: Request, env: Env): Promise<boolean> {
   const presented = readDeviceToken(request);
   if (!presented) return false;
-  const result = await env.DB.prepare("DELETE FROM device_tokens WHERE token_hash = ?").bind(await sha256Hex(presented)).run();
-  return result.meta.changes > 0;
+  const revoked = await rows(env.DB, Query.delete(deviceTokens).pipe(
+    Query.where(Query.eq(deviceTokens.token_hash, await sha256Hex(presented))),
+    Query.returning({ token_hash: deviceTokens.token_hash })));
+  return revoked.length > 0;
+}
+
+/** The machine stored under `key`, with or without an ID. */
+async function machineOf(env: Env, key: string): Promise<{ readonly id: string; readonly needs_id: number } | undefined> {
+  return await firstRow(env.DB, Query.select({ id: machines.id, needs_id: machines.needs_id }).pipe(
+    Query.from(machines), Query.where(Query.eq(machines.key, key))));
 }
 
 export type MachineCaller =
@@ -181,22 +198,28 @@ export async function authorizeMachine(request: Request, env: Env): Promise<Mach
   if (presentedKey === null || !isMachineKey(presentedKey)) return { kind: "refused", status: UPGRADE_REQUIRED_STATUS, error: UPGRADE_REQUIRED_ERROR };
   const presentedHash = await sha256Hex(presented);
   if (env.DEV_TOKEN && presented === env.DEV_TOKEN) {
-    await env.DB.prepare("INSERT INTO machines (key, id, created_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING")
-      .bind(presentedKey, `dev-${(await sha256Hex(presentedKey)).slice(0, 12)}`, Date.now()).run();
+    await rows(env.DB, Query.upsert(machines, {
+      key: presentedKey, id: `dev-${(await sha256Hex(presentedKey)).slice(0, 12)}`, created_at: Date.now(),
+    }, ["key"]));
     return { kind: "machine", machineKey: presentedKey, deviceHash: presentedHash };
   }
 
-  const row = await env.DB.prepare(`SELECT s.ended_at, d.token_hash, d.machine_key FROM machine_sessions s
-                                    JOIN device_tokens d ON d.token_hash = s.token_hash WHERE s.session_hash = ?`)
-    .bind(presentedHash).first<{ ended_at: number | null; token_hash: string; machine_key: string }>();
-  if (row === null) return { kind: "unauthorized" };
+  const row = await firstRow(env.DB, Query.select({
+    ended_at: machineSessions.ended_at, token_hash: deviceTokens.token_hash, machine_key: deviceTokens.machine_key,
+  }).pipe(
+    Query.from(machineSessions),
+    Query.innerJoin(deviceTokens, Query.eq(deviceTokens.token_hash, machineSessions.token_hash)),
+    Query.where(Query.eq(machineSessions.session_hash, presentedHash))));
+  if (row === undefined) return { kind: "unauthorized" };
   if (row.ended_at !== null) return { kind: "refused", status: 401, error: SESSION_ENDED_ERROR };
   if (presentedKey !== row.machine_key) return { kind: "anotherMachine", refusal: await anotherMachine(env, row.machine_key) };
 
   // The dashboard shows last_seen only for a machine whose daemon is offline, and the hub stamps it when
   // a daemon disconnects; a daemon makes requests every minute or so, so writing each one is pointless.
-  await env.DB.prepare("UPDATE device_tokens SET last_seen = ?1 WHERE token_hash = ?2 AND (last_seen IS NULL OR last_seen < ?1 - ?3)")
-    .bind(Date.now(), row.token_hash, LAST_SEEN_INTERVAL_MS).run();
+  const now = Date.now();
+  await rows(env.DB, Query.update(deviceTokens, { last_seen: now }).pipe(Query.where(Query.and(
+    Query.eq(deviceTokens.token_hash, row.token_hash),
+    Query.or(Query.isNull(deviceTokens.last_seen), Query.lt(deviceTokens.last_seen, now - LAST_SEEN_INTERVAL_MS))))));
   return { kind: "machine", machineKey: row.machine_key, deviceHash: row.token_hash };
 }
 
@@ -207,8 +230,9 @@ const LAST_SEEN_INTERVAL_MS = 5 * 60_000;
 export async function renameMachine(env: Env, input: { readonly key: string; readonly id: string }): Promise<{ readonly refused?: string }> {
   if (!isMachineId(input.id)) return { refused: `"${input.id}" is not a machine ID: use ${MACHINE_ID_RULE}` };
   try {
-    const result = await env.DB.prepare("UPDATE machines SET id = ?, needs_id = 0 WHERE key = ?").bind(input.id, input.key).run();
-    return result.meta.changes === 0 ? { refused: "no such machine" } : {};
+    const renamed = await rows(env.DB, Query.update(machines, { id: input.id, needs_id: 0 }).pipe(
+      Query.where(Query.eq(machines.key, input.key)), Query.returning({ key: machines.key })));
+    return renamed.length === 0 ? { refused: "no such machine" } : {};
   } catch (cause) {
     if (String(cause).includes("UNIQUE constraint failed: machines.id")) return { refused: `another machine is already called "${input.id}"` };
     throw cause;

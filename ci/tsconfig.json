@@ -1,5 +1,5 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": { "types": ["bun"] },
-  "include": ["deploy.ts", "../test/deploy.test.ts"]
+  "include": ["deploy.ts", "../test/deploy.test.ts", "../test/no-raw-sql.test.ts"]
 }

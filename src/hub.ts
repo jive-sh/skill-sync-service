@@ -5,6 +5,11 @@ import {
   DAEMON_VERSION_HEADER, isDiscordBotToken, skillOf, type AccountUsage, type AddSkillResponse, type MachineAccountReading, type DaemonMessage, type DiscordBot, type DiscordBotTokenNotDelivered, type FileHash, type DashboardMessage, type FolderState, type HubToDaemon, type ListSkillsResponse,
   type MachineRefinement, type MachineRenameRefused, type MachineView, type Refinement, type SkillView, type SlackBot, type SlackTokensNotDelivered, type Snapshot, type SyncedSkill,
 } from "@jive-sh/skill-sync";
+import { Function, Query, Table } from "effect-qb";
+import {
+  accountReadings, batch, deviceTokens, files, firstRow, folders, machineRefinements, machines, onConflictDoNothing, rows, sessionFirstReports,
+  skills, sqlOf, syncedSkills,
+} from "./database";
 import type { Env } from "./env";
 import { renameMachine } from "./machines";
 import { prefsFor } from "./prefs";
@@ -48,6 +53,8 @@ const PUBLISHED_TTL_MS = 60_000;
 const PUBLISHED_RETRY_MS = 10_000;
 /** Longer than any tool's 30-day period, so a session still counted keeps its first reporter. */
 const SESSION_FIRST_REPORT_KEPT_MS = 45 * 24 * 60 * 60 * 1000;
+/** Rows of `session_first_reports` to one insert: 4 bound parameters a row, under D1's 100 a statement. */
+const FIRST_REPORTS_PER_STATEMENT = 24;
 
 /**
  * The tables a dashboard snapshot is built from, each with the query that reads it. Every write to one of
@@ -55,21 +62,55 @@ const SESSION_FIRST_REPORT_KEPT_MS = 45 * 24 * 60 * 60 * 1000;
  * rest come from what the hub read last, so a status line changing does not re-read every file.
  */
 const SNAPSHOT_QUERIES = {
-  device_tokens: "SELECT machine_key, MAX(last_seen) AS last_seen FROM device_tokens GROUP BY machine_key",
-  folders: "SELECT machine_key, path, enabled, state, detail, last_activity_at, last_activity FROM folders ORDER BY machine_key, path",
-  skills: "SELECT machine_key, folder, skill, files FROM skills ORDER BY skill",
-  files: "SELECT path, hash, updated_by_key, edited_at FROM files WHERE hash IS NOT NULL ORDER BY path",
+  device_tokens: Query.select({ machine_key: deviceTokens.machine_key, last_seen: Function.max(deviceTokens.last_seen) }).pipe(
+    Query.from(deviceTokens), Query.groupBy(deviceTokens.machine_key)),
+  folders: Query.select({
+    machine_key: folders.machine_key, path: folders.path, enabled: folders.enabled, state: folders.state, detail: folders.detail,
+    last_activity_at: folders.last_activity_at, last_activity: folders.last_activity,
+  }).pipe(Query.from(folders), Query.orderBy(folders.machine_key), Query.orderBy(folders.path)),
+  skills: Query.select({ machine_key: skills.machine_key, folder: skills.folder, skill: skills.skill, files: skills.files }).pipe(
+    Query.from(skills), Query.orderBy(skills.skill)),
+  files: Query.select({ path: files.path, hash: files.hash, updated_by_key: files.updated_by_key, edited_at: files.edited_at }).pipe(
+    Query.from(files), Query.where(Query.isNotNull(files.hash)), Query.orderBy(files.path)),
   // A machine with no ID (`needs_id`) has a placeholder in `id` that nothing shows: null here.
-  machines: "SELECT key, CASE WHEN needs_id = 0 THEN id END AS id FROM machines",
+  machines: Query.select({ key: machines.key, id: Query.case().when(Query.eq(machines.needs_id, 0), machines.id).else(null) }).pipe(
+    Query.from(machines)),
   // Deleted skills stay in the table so daemons delete their copies, but are no longer on the list.
-  synced_skills: "SELECT skill FROM synced_skills WHERE deleted_at IS NULL ORDER BY skill",
-  account_readings: "SELECT machine_key, usage, reported_at FROM account_readings",
-  session_first_reports: "SELECT tool, session_id, machine_key FROM session_first_reports",
-} as const;
+  synced_skills: Query.select({ skill: syncedSkills.skill }).pipe(
+    Query.from(syncedSkills), Query.where(Query.isNull(syncedSkills.deleted_at)), Query.orderBy(syncedSkills.skill)),
+  account_readings: Query.select({ machine_key: accountReadings.machine_key, usage: accountReadings.usage, reported_at: accountReadings.reported_at }).pipe(
+    Query.from(accountReadings)),
+  session_first_reports: Query.select({
+    tool: sessionFirstReports.tool, session_id: sessionFirstReports.session_id, machine_key: sessionFirstReports.machine_key,
+  }).pipe(Query.from(sessionFirstReports)),
+};
 export type SnapshotTable = keyof typeof SNAPSHOT_QUERIES;
 const SNAPSHOT_TABLES = Object.keys(SNAPSHOT_QUERIES) as SnapshotTable[];
+/** The rows of one snapshot table, read from D1. */
+const readSnapshotTable = async (env: Env, table: SnapshotTable): Promise<ReadonlyArray<unknown>> => {
+  switch (table) {
+    case "device_tokens": return await rows(env.DB, SNAPSHOT_QUERIES.device_tokens);
+    case "folders": return await rows(env.DB, SNAPSHOT_QUERIES.folders);
+    case "skills": return await rows(env.DB, SNAPSHOT_QUERIES.skills);
+    case "files": return await rows(env.DB, SNAPSHOT_QUERIES.files);
+    case "machines": return await rows(env.DB, SNAPSHOT_QUERIES.machines);
+    case "synced_skills": return await rows(env.DB, SNAPSHOT_QUERIES.synced_skills);
+    case "account_readings": return await rows(env.DB, SNAPSHOT_QUERIES.account_readings);
+    case "session_first_reports": return await rows(env.DB, SNAPSHOT_QUERIES.session_first_reports);
+  }
+};
+const SNAPSHOT_SQL: Record<SnapshotTable, string> = {
+  device_tokens: sqlOf(SNAPSHOT_QUERIES.device_tokens),
+  folders: sqlOf(SNAPSHOT_QUERIES.folders),
+  skills: sqlOf(SNAPSHOT_QUERIES.skills),
+  files: sqlOf(SNAPSHOT_QUERIES.files),
+  machines: sqlOf(SNAPSHOT_QUERIES.machines),
+  synced_skills: sqlOf(SNAPSHOT_QUERIES.synced_skills),
+  account_readings: sqlOf(SNAPSHOT_QUERIES.account_readings),
+  session_first_reports: sqlOf(SNAPSHOT_QUERIES.session_first_reports),
+};
 /** Keyed by the query too, so a deploy that changes what a table's query returns never reads rows stored in the old shape. */
-const storageKey = (table: SnapshotTable): string => `snapshot:${table}:${SNAPSHOT_QUERIES[table]}`;
+const storageKey = (table: SnapshotTable): string => `snapshot:${table}:${SNAPSHOT_SQL[table]}`;
 type TableRows = Record<SnapshotTable, ReadonlyArray<unknown>>;
 
 interface FolderRow {
@@ -222,13 +263,14 @@ export class Hub extends DurableObject<Env> {
    * again brings it back.
    */
   private async setSkill(skill: string, synced: boolean): Promise<boolean> {
-    const before = await this.env.DB.prepare("SELECT deleted_at FROM synced_skills WHERE skill = ?")
-      .bind(skill).first<{ deleted_at: number | null }>();
-    if (synced && before !== null && before.deleted_at === null) return false;
-    await (synced
-      ? this.env.DB.prepare(`INSERT INTO synced_skills (skill, added_at) VALUES (?, ?)
-                              ON CONFLICT(skill) DO UPDATE SET deleted_at = NULL`).bind(skill, Date.now())
-      : this.env.DB.prepare("DELETE FROM synced_skills WHERE skill = ?").bind(skill)).run();
+    const before = await firstRow(this.env.DB, Query.select({ deleted_at: syncedSkills.deleted_at }).pipe(
+      Query.from(syncedSkills), Query.where(Query.eq(syncedSkills.skill, skill))));
+    if (synced && before !== undefined && before.deleted_at === null) return false;
+    if (synced) {
+      await rows(this.env.DB, Query.upsert(syncedSkills, { skill, added_at: Date.now() }, ["skill"], { deleted_at: null }));
+    } else {
+      await rows(this.env.DB, Query.delete(syncedSkills).pipe(Query.where(Query.eq(syncedSkills.skill, skill))));
+    }
     await this.invalidate(["synced_skills"]);
     // The list is the same for every machine, so every connected daemon gets it.
     for (const machineKey of this.connectedMachines()) {
@@ -264,9 +306,9 @@ export class Hub extends DurableObject<Env> {
         const refinement = refinementFrom(status.refinement);
         if (refinement === undefined) return;
         const reported: MachineRefinement = { type: "refinement", machineKey: attachment.machineKey, reportedAt: Date.now(), refinement };
-        await this.env.DB.prepare(`INSERT INTO machine_refinements (machine_key, refinement, reported_at) VALUES (?, ?, ?)
-                                    ON CONFLICT(machine_key) DO UPDATE SET refinement = excluded.refinement, reported_at = excluded.reported_at`)
-          .bind(attachment.machineKey, JSON.stringify(refinement), reported.reportedAt).run();
+        await rows(this.env.DB, Query.upsert(machineRefinements,
+          { machine_key: attachment.machineKey, refinement: JSON.stringify(refinement), reported_at: reported.reportedAt }, ["machine_key"],
+          { refinement: Query.excluded(machineRefinements.refinement), reported_at: Query.excluded(machineRefinements.reported_at) }));
         // Only this machine's part changed, so dashboards get it alone, not a new snapshot.
         for (const ws of this.ctx.getWebSockets("dashboard")) send(ws, reported);
         return;
@@ -286,16 +328,12 @@ export class Hub extends DurableObject<Env> {
         return;
       }
       if (status.type !== "status") return;
-      await this.env.DB.prepare(
-        `UPDATE folders SET state = ?, detail = ?,
-           last_activity_at = CASE WHEN ? IS NULL THEN last_activity_at ELSE ? END,
-           last_activity = COALESCE(?, last_activity)
-         WHERE machine_key = ? AND path = ?`,
-      ).bind(
-        status.state, status.detail ?? null,
-        status.activity ?? null, Date.now(), status.activity ?? null,
-        attachment.machineKey, status.folder,
-      ).run();
+      // A status with no activity keeps the folder's last one and when it was.
+      const folder = Query.and(Query.eq(folders.machine_key, attachment.machineKey), Query.eq(folders.path, status.folder));
+      const detail = status.detail ?? null;
+      await rows(this.env.DB, status.activity === undefined || status.activity === null
+        ? Query.update(folders, { state: status.state, detail }).pipe(Query.where(folder))
+        : Query.update(folders, { state: status.state, detail, last_activity_at: Date.now(), last_activity: status.activity }).pipe(Query.where(folder)));
       await this.invalidate(["folders"]);
       await this.broadcast();
       return;
@@ -303,8 +341,8 @@ export class Hub extends DurableObject<Env> {
 
     const change = message as DashboardMessage;
     if (change.type === "setFolder") {
-      await this.env.DB.prepare("UPDATE folders SET enabled = ? WHERE machine_key = ? AND path = ?")
-        .bind(change.enabled ? 1 : 0, change.machineKey, change.path).run();
+      await rows(this.env.DB, Query.update(folders, { enabled: change.enabled ? 1 : 0 }).pipe(
+        Query.where(Query.and(Query.eq(folders.machine_key, change.machineKey), Query.eq(folders.path, change.path)))));
       await this.invalidate(["folders"]);
       this.toDaemons(change.machineKey, { type: "prefs", folders: await prefsFor(this.env, change.machineKey) });
     } else if (change.type === "setSkill") {
@@ -369,32 +407,35 @@ export class Hub extends DurableObject<Env> {
     const sessions = usage.flatMap((account) => account.local.state === "spend" || account.local.state === "tokens"
       ? account.local.sessions.map((session) => ({ tool: account.tool, id: session.id }))
       : []).filter((session) => !known.has(sessionKey(session)));
+    // Several sessions to a statement, as many as D1's limit of 100 bound parameters takes at 4 a row.
+    const firstReportRows = sessions.map((session) => ({ tool: session.tool, session_id: session.id, machine_key: machineKey, reported_at: now }));
     const firstReports = [
-      ...(sessions.length === 0 ? [] : [
-        this.env.DB.prepare(`INSERT INTO session_first_reports (tool, session_id, machine_key, reported_at)
-                              SELECT json_extract(value, '$.tool'), json_extract(value, '$.id'), ?, ? FROM json_each(?) WHERE true
-                              ON CONFLICT(tool, session_id) DO NOTHING`).bind(machineKey, now, JSON.stringify(sessions)),
-      ]),
+      ...chunks(firstReportRows, FIRST_REPORTS_PER_STATEMENT).map((chunk) => Query.insert(sessionFirstReports).pipe(
+        Query.from(Query.values(chunk)), onConflictDoNothing(["tool", "session_id"]), Query.returning({ tool: sessionFirstReports.tool }))),
       // Past every tool's period, a session counts nowhere, so who reported it first no longer matters.
-      this.env.DB.prepare("DELETE FROM session_first_reports WHERE reported_at < ?").bind(now - SESSION_FIRST_REPORT_KEPT_MS),
+      Query.delete(sessionFirstReports).pipe(
+        Query.where(Query.lt(sessionFirstReports.reported_at, now - SESSION_FIRST_REPORT_KEPT_MS)), Query.returning({ tool: sessionFirstReports.tool })),
     ];
-    const results = await this.env.DB.batch([
+    // At most `MAX_ACCOUNTS` homes, so the list of them fits in one statement.
+    const homes = usage.map((account) => account.home);
+    const changed = await batch(this.env.DB, [
       ...firstReports,
-      this.env.DB.prepare("DELETE FROM account_readings WHERE machine_key = ? AND home NOT IN (SELECT value FROM json_each(?))")
-        .bind(machineKey, JSON.stringify(usage.map((account) => account.home))),
-      ...usage.map((account) => this.env.DB.prepare(
-        `INSERT INTO account_readings (machine_key, home, usage, reported_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(machine_key, home) DO UPDATE SET usage = excluded.usage, reported_at = excluded.reported_at`,
-      ).bind(machineKey, account.home, JSON.stringify(account), now)),
+      isNonEmpty(homes)
+        ? Query.delete(accountReadings).pipe(Query.where(Query.and(Query.eq(accountReadings.machine_key, machineKey), Query.notIn(accountReadings.home, ...homes))))
+        : Query.delete(accountReadings).pipe(Query.where(Query.eq(accountReadings.machine_key, machineKey))),
+      ...usage.map((account) => Query.upsert(accountReadings,
+        { machine_key: machineKey, home: account.home, usage: JSON.stringify(account), reported_at: now }, ["machine_key", "home"],
+        { usage: Query.excluded(accountReadings.usage), reported_at: Query.excluded(accountReadings.reported_at) })),
     ]);
-    return { firstReportsChanged: results.slice(0, firstReports.length).some((result) => result.meta.changes > 0), newSessions: sessions.length };
+    return { firstReportsChanged: changed.slice(0, firstReports.length).some((count) => count > 0), newSessions: sessions.length };
   }
 
   /** Every machine's last refinement report, as dashboards are sent them. */
   private async refinements(): Promise<ReadonlyArray<MachineRefinement>> {
-    const { results } = await this.env.DB.prepare("SELECT machine_key, refinement, reported_at FROM machine_refinements ORDER BY machine_key")
-      .all<{ machine_key: string; refinement: string; reported_at: number }>();
-    return results.flatMap((row) => {
+    const reports = await rows(this.env.DB, Query.select({
+      machine_key: machineRefinements.machine_key, refinement: machineRefinements.refinement, reported_at: machineRefinements.reported_at,
+    }).pipe(Query.from(machineRefinements), Query.orderBy(machineRefinements.machine_key)));
+    return reports.flatMap((row) => {
       const refinement = refinementFrom(JSON.parse(row.refinement));
       return refinement === undefined ? [] : [{ type: "refinement" as const, machineKey: row.machine_key, reportedAt: row.reported_at, refinement }];
     });
@@ -426,9 +467,10 @@ export class Hub extends DurableObject<Env> {
     const attachment = ws.deserializeAttachment() as Attachment;
     if (attachment.kind === "daemon") {
       this.workflows.disconnected(attachment);
-      await this.env.DB.prepare(`UPDATE device_tokens SET last_seen = ?1 WHERE token_hash =
-                                   (SELECT token_hash FROM device_tokens WHERE machine_key = ?2 ORDER BY last_seen DESC LIMIT 1)`)
-        .bind(Date.now(), attachment.machineKey).run();
+      const latest = Table.alias(deviceTokens, "latest");
+      await rows(this.env.DB, Query.update(deviceTokens, { last_seen: Date.now() }).pipe(Query.where(Query.eq(deviceTokens.token_hash,
+        Query.scalar(Query.select({ token_hash: latest.token_hash }).pipe(
+          Query.from(latest), Query.where(Query.eq(latest.machine_key, attachment.machineKey)), Query.orderBy(latest.last_seen, "desc"), Query.limit(1)))))));
       await this.invalidate(["device_tokens"]);
     }
     await this.broadcast(ws);
@@ -469,12 +511,12 @@ export class Hub extends DurableObject<Env> {
       if (this.generations.get(table) === started.get(table)) this.cached[table] = held;
     }
     if (missing.length > 0) {
-      const results = await this.env.DB.batch(missing.map((table) => this.env.DB.prepare(SNAPSHOT_QUERIES[table])));
+      const results = await Promise.all(missing.map((table) => readSnapshotTable(this.env, table)));
       // Which tables a wake or write cost, so what this cache saves shows in the logs.
-      console.log(`snapshot tables read from D1: ${missing.map((table, index) => `${table} (${results[index]?.meta.rows_read ?? "?"} rows)`).join(", ")}`);
+      console.log(`snapshot tables read from D1: ${missing.map((table, index) => `${table} (${results[index]?.length ?? "?"} rows returned)`).join(", ")}`);
       const kept: Record<string, ReadonlyArray<unknown>> = {};
       missing.forEach((table, index) => {
-        const read = results[index]?.results ?? [];
+        const read = results[index] ?? [];
         rows[table] = read;
         // A table written while it was being read is used once but not kept.
         if (this.generations.get(table) !== started.get(table)) return;
@@ -626,9 +668,11 @@ function discordBotFrom(value: unknown): DiscordBot | undefined {
  * no report, or its workflow is not running or not of that name.
  */
 export async function refinementFigures(env: Env, machineId: string, workflow: string): Promise<object | undefined> {
-  const row = await env.DB.prepare(`SELECT r.refinement FROM machine_refinements r JOIN machines m ON m.key = r.machine_key
-                                    WHERE m.id = ? AND m.needs_id = 0`).bind(machineId).first<{ refinement: string }>();
-  if (row === null) return undefined;
+  const row = await firstRow(env.DB, Query.select({ refinement: machineRefinements.refinement }).pipe(
+    Query.from(machineRefinements),
+    Query.innerJoin(machines, Query.eq(machines.key, machineRefinements.machine_key)),
+    Query.where(Query.and(Query.eq(machines.id, machineId), Query.eq(machines.needs_id, 0)))));
+  if (row === undefined) return undefined;
   const refinement = refinementFrom(JSON.parse(row.refinement));
   return refinement?.state === "running" && Object.hasOwn(refinement.data.figures, workflow) ? refinement.data.figures[workflow] : undefined;
 }
@@ -659,3 +703,12 @@ function parseFiles(json: string): FileHash[] {
   return (JSON.parse(json) as (string | FileHash)[])
     .map((file) => (typeof file === "string" ? { path: file, hash: "" } : file));
 }
+
+/** `list` in runs of `size`, the last one shorter. */
+const chunks = <A>(list: ReadonlyArray<A>, size: number): Array<[A, ...A[]]> => {
+  const runs: Array<[A, ...A[]]> = [];
+  for (let start = 0; start < list.length; start += size) runs.push(list.slice(start, start + size) as [A, ...A[]]);
+  return runs;
+};
+
+const isNonEmpty = <A>(list: A[]): list is [A, ...A[]] => list.length > 0;

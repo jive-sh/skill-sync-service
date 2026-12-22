@@ -2,12 +2,15 @@ import {
   invalidPathReason, isSkillName, skillOf, type FoldersRequest, type FoldersResponse, type ListFilesResponse,
   type PutFileRequest, MACHINE_MISMATCH_STATUS,
 } from "@jive-sh/skill-sync";
-import { loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
+import { Function, Query, Table } from "effect-qb";
+import { Query as SqliteQuery } from "effect-qb/sqlite";
+import { isClaimed, loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
+import { batch, files, firstRow, folders, machines, rows, skills, syncedSkills } from "./database";
 import type { Env } from "./env";
 import { refinementFigures, type SnapshotTable } from "./hub";
 import { authorizeMachine, createSessionChallenge, revokeDeviceToken, startMachineSession } from "./machines";
 import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from "./pages";
-import { prefsFor, SKILL_OF_PATH } from "./prefs";
+import { prefsFor } from "./prefs";
 import { devSessionCookie, endSession, hasSession } from "./session";
 import { approveSignInRequest, claimSignInRequest, createSignInRequest, openSignInRequest } from "./sign-in-requests";
 import { json, sha256Bytes } from "./util";
@@ -114,11 +117,6 @@ export default {
   },
 };
 
-async function isClaimed(env: Env): Promise<boolean> {
-  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM credentials").first<{ n: number }>();
-  return (row?.n ?? 0) > 0;
-}
-
 /** One hub for the whole service: every machine and dashboard has to meet in the same place. */
 const hub = (env: Env) => env.HUB.get(env.HUB.idFromName("global"));
 
@@ -161,29 +159,42 @@ async function toHub(env: Env, request: Request, kind: "daemon" | "dashboard", d
  */
 async function registerFolders(request: Request, env: Env, machineKey: string): Promise<Response> {
   const body = await request.json() as Partial<FoldersRequest>;
-  const folders: FoldersRequest["folders"] = (Array.isArray(body.folders) ? body.folders : [])
+  const reportedFolders: FoldersRequest["folders"] = (Array.isArray(body.folders) ? body.folders : [])
     .filter((folder) => typeof folder?.path === "string" && Array.isArray(folder.skills));
-  const reported = folders.flatMap((folder) => folder.skills.map((skill) => [folder.path, skill.name]));
+  const reportedPaths = new Set(reportedFolders.map((folder) => folder.path));
+  const reportedSkills = new Set(reportedFolders.flatMap((folder) => folder.skills.map((skill) => skillKey(folder.path, skill.name))));
   const now = Date.now();
 
-  const results = await env.DB.batch([
-    env.DB.prepare("DELETE FROM folders WHERE machine_key = ? AND path NOT IN (SELECT value FROM json_each(?))")
-      .bind(machineKey, JSON.stringify(folders.map((folder) => folder.path))),
-    // NOT IN builds the reported list once; a correlated NOT EXISTS walked it again for every row, reading rows × skills.
-    env.DB.prepare(`DELETE FROM skills WHERE machine_key = ? AND (folder, skill) NOT IN (
-                      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`)
-      .bind(machineKey, JSON.stringify(reported)),
-    ...folders.flatMap((folder) => [
-      env.DB.prepare(`INSERT INTO folders (machine_key, path, enabled, detected_at) VALUES (?, ?, 0, ?)
-                      ON CONFLICT(machine_key, path) DO NOTHING`).bind(machineKey, folder.path, now),
-      ...folder.skills.map((skill) => env.DB.prepare(`INSERT INTO skills (machine_key, folder, skill, files) VALUES (?, ?, ?, ?)
-                                                       ON CONFLICT(machine_key, folder, skill) DO UPDATE SET files = excluded.files
-                                                       WHERE files IS NOT excluded.files`)
-        .bind(machineKey, folder.path, skill.name, JSON.stringify(skill.files))),
+  // What the machine had is read first, so each row it no longer reports is deleted by its key. A list of every
+  // reported row in one statement would pass D1's limit of 100 bound parameters on a machine with many skills.
+  const [knownFolders, knownSkills] = await Promise.all([
+    rows(env.DB, Query.select({ path: folders.path }).pipe(Query.from(folders), Query.where(Query.eq(folders.machine_key, machineKey)))),
+    rows(env.DB, Query.select({ folder: skills.folder, skill: skills.skill }).pipe(
+      Query.from(skills), Query.where(Query.eq(skills.machine_key, machineKey)))),
+  ]);
+  // Every write returns the rows it changed, so a report that changes nothing is seen to change nothing.
+  const changed = await batch(env.DB, [
+    ...knownFolders.filter((row) => !reportedPaths.has(row.path)).map((row) => Query.delete(folders).pipe(
+      Query.where(Query.and(Query.eq(folders.machine_key, machineKey), Query.eq(folders.path, row.path))),
+      Query.returning({ path: folders.path }))),
+    ...knownSkills.filter((row) => !reportedSkills.has(skillKey(row.folder, row.skill))).map((row) => Query.delete(skills).pipe(
+      Query.where(Query.and(Query.eq(skills.machine_key, machineKey), Query.eq(skills.folder, row.folder), Query.eq(skills.skill, row.skill))),
+      Query.returning({ skill: skills.skill }))),
+    ...reportedFolders.flatMap((folder) => [
+      Query.upsert(folders, { machine_key: machineKey, path: folder.path, enabled: 0, detected_at: now }, ["machine_key", "path"]).pipe(
+        Query.returning({ path: folders.path })),
+      ...folder.skills.map((skill) => Query.insert(skills, {
+        machine_key: machineKey, folder: folder.path, skill: skill.name, files: JSON.stringify(skill.files),
+      }).pipe(
+        SqliteQuery.onConflict(["machine_key", "folder", "skill"], {
+          update: { files: Query.excluded(skills.files) },
+          where: Query.isDistinctFrom(skills.files, Query.excluded(skills.files)),
+        }),
+        Query.returning({ skill: skills.skill }))),
     ]),
   ]);
 
-  if (results.some((result) => result.meta.changes > 0)) await refreshDashboards(env, ["folders", "skills"]);
+  if (changed.some((count) => count > 0)) await refreshDashboards(env, ["folders", "skills"]);
   const response: FoldersResponse = { folders: await prefsFor(env, machineKey) };
   return json(response);
 }
@@ -191,16 +202,19 @@ async function registerFolders(request: Request, env: Env, machineKey: string): 
 /** Everything after the caller's cursor, oldest first, so a partial apply can resume where it stopped. */
 async function listFiles(url: URL, env: Env): Promise<Response> {
   const since = Number(url.searchParams.get("since") ?? 0);
-  const { results } = await env.DB
-    .prepare(`SELECT files.path, files.hash, files.seq, files.edited_at,
-                    CASE WHEN machines.needs_id = 0 THEN machines.id ELSE 'a machine with no ID' END AS updated_by_id
-             FROM files JOIN machines ON machines.key = files.updated_by_key WHERE files.seq > ? ORDER BY files.seq ASC LIMIT 500`)
-    .bind(Number.isFinite(since) ? since : 0).all<FileRow>();
+  const changes: ReadonlyArray<FileRow> = await rows(env.DB, Query.select({
+    path: files.path, hash: files.hash, seq: files.seq, edited_at: files.edited_at,
+    updated_by_id: Query.case().when(Query.eq(machines.needs_id, 0), machines.id).else("a machine with no ID"),
+  }).pipe(
+    Query.from(files),
+    Query.innerJoin(machines, Query.eq(machines.key, files.updated_by_key)),
+    Query.where(Query.gt(files.seq, Number.isFinite(since) ? since : 0)),
+    Query.orderBy(files.seq, "asc"),
+    Query.limit(500)));
 
-  const rows = results ?? [];
   const body: ListFilesResponse = {
-    cursor: rows.length > 0 ? rows[rows.length - 1]!.seq : since,
-    files: rows.map((row) => ({
+    cursor: changes.length > 0 ? changes[changes.length - 1]!.seq : since,
+    files: changes.map((row) => ({
       path: row.path,
       hash: row.hash,
       editedAt: row.edited_at,
@@ -274,21 +288,23 @@ async function putFile(request: Request, env: Env, machineKey: string): Promise<
   // The latest edit wins: the write lands only if it was edited later than the version held, decided in
   // one statement so two machines writing at once cannot both win. The counter lives in the table rather
   // than a separate row for the same reason.
-  const result = await env.DB
-    .prepare(`INSERT INTO files (path, hash, seq, updated_at, updated_by_key, edited_at)
-              VALUES (?, ?, (SELECT IFNULL(MAX(seq), 0) + 1 FROM files), ?, ?, ?)
-              ON CONFLICT(path) DO UPDATE SET
-                hash = excluded.hash,
-                seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
-                updated_at = excluded.updated_at,
-                updated_by_key = excluded.updated_by_key,
-                edited_at = excluded.edited_at
-              WHERE excluded.edited_at > files.edited_at AND excluded.hash IS NOT files.hash`)
-    .bind(path, hash, Date.now(), machineKey, Math.floor(editedAt)).run();
+  const written = await rows(env.DB, Query.insert(files, {
+    path, hash, seq: nextSeq(), updated_at: Date.now(), updated_by_key: machineKey, edited_at: Math.floor(editedAt),
+  }).pipe(
+    SqliteQuery.onConflict(["path"], {
+      update: {
+        hash: Query.excluded(files.hash),
+        seq: nextSeq(),
+        updated_at: Query.excluded(files.updated_at),
+        updated_by_key: Query.excluded(files.updated_by_key),
+        edited_at: Query.excluded(files.edited_at),
+      },
+      where: Query.and(Query.gt(Query.excluded(files.edited_at), files.edited_at), Query.isDistinctFrom(Query.excluded(files.hash), files.hash)),
+    }),
+    Query.returning({ path: files.path })));
 
-  if (result.meta.changes === 0) {
-    const current = await env.DB.prepare("SELECT hash, edited_at FROM files WHERE path = ?")
-      .bind(path).first<{ hash: string | null; edited_at: number }>();
+  if (written.length === 0) {
+    const current = await heldVersion(env, path);
     // Already the version held: nothing to change, and nothing for the sender to apply.
     if ((current?.hash ?? null) === hash) return json({ ok: true, unchanged: true });
     return json({ error: "a later edit is held", currentHash: current?.hash ?? null, currentEditedAt: current?.edited_at ?? 0 }, 409);
@@ -307,30 +323,31 @@ async function putFile(request: Request, env: Env, machineKey: string): Promise<
  * so every daemon pulls it.
  */
 async function putFileIfHash(env: Env, machineKey: string, input: { readonly path: string; readonly hash: string | null; readonly ifHash: string | null; readonly editedAt: number }): Promise<Response> {
-  const result = input.ifHash === null
-    ? await env.DB
-      .prepare(`INSERT INTO files (path, hash, seq, updated_at, updated_by_key, edited_at)
-                VALUES (?1, ?2, (SELECT IFNULL(MAX(seq), 0) + 1 FROM files), ?3, ?4, ?5)
-                ON CONFLICT(path) DO UPDATE SET
-                  hash = excluded.hash,
-                  seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
-                  updated_at = excluded.updated_at,
-                  updated_by_key = excluded.updated_by_key,
-                  edited_at = MAX(excluded.edited_at, files.edited_at + 1)
-                WHERE files.hash IS NULL`)
-      .bind(input.path, input.hash, Date.now(), machineKey, input.editedAt).run()
-    : await env.DB
-      .prepare(`UPDATE files SET
-                  hash = ?1,
-                  seq = (SELECT IFNULL(MAX(seq), 0) + 1 FROM files),
-                  updated_at = ?2,
-                  updated_by_key = ?3,
-                  edited_at = MAX(?4, edited_at + 1)
-                WHERE path = ?5 AND hash = ?6`)
-      .bind(input.hash, Date.now(), machineKey, input.editedAt, input.path, input.ifHash).run();
-  if (result.meta.changes === 0) {
-    const current = await env.DB.prepare("SELECT hash, edited_at FROM files WHERE path = ?")
-      .bind(input.path).first<{ hash: string | null; edited_at: number }>();
+  // The edit time the write takes, as MAX(sent, held + 1): the one sent, or one past the replaced version's when that is later.
+  const heldPlusOne = Function.add(files.edited_at, 1);
+  const editedAt = Query.case().when(Query.gt(heldPlusOne, input.editedAt), heldPlusOne).else(input.editedAt);
+  const written = input.ifHash === null
+    ? await rows(env.DB, Query.insert(files, {
+      path: input.path, hash: input.hash, seq: nextSeq(), updated_at: Date.now(), updated_by_key: machineKey, edited_at: input.editedAt,
+    }).pipe(
+      SqliteQuery.onConflict(["path"], {
+        update: {
+          hash: Query.excluded(files.hash),
+          seq: nextSeq(),
+          updated_at: Query.excluded(files.updated_at),
+          updated_by_key: Query.excluded(files.updated_by_key),
+          edited_at: editedAt,
+        },
+        where: Query.isNull(files.hash),
+      }),
+      Query.returning({ path: files.path })))
+    : await rows(env.DB, Query.update(files, {
+      hash: input.hash, seq: nextSeq(), updated_at: Date.now(), updated_by_key: machineKey, edited_at: editedAt,
+    }).pipe(
+      Query.where(Query.and(Query.eq(files.path, input.path), Query.eq(files.hash, input.ifHash))),
+      Query.returning({ path: files.path })));
+  if (written.length === 0) {
+    const current = await heldVersion(env, input.path);
     return json({ error: "the file does not hold the version named", currentHash: current?.hash ?? null, currentEditedAt: current?.edited_at ?? 0 }, 409);
   }
   await markSkill(env, skillOf(input.path));
@@ -344,14 +361,30 @@ async function putFileIfHash(env: Env, machineKey: string, input: { readonly pat
  * brings it back.
  */
 async function markSkill(env: Env, skill: string): Promise<void> {
-  await env.DB.prepare(
-    `UPDATE synced_skills SET deleted_at = CASE
-       WHEN EXISTS (SELECT 1 FROM files WHERE hash IS NOT NULL AND ${SKILL_OF_PATH} = ?1) THEN NULL
-       ELSE COALESCE(deleted_at, ?2) END
-     WHERE skill = ?1`,
-  ).bind(skill, Date.now()).run();
+  // A file is the skill's when its path is the skill's name or starts with it and a slash, as `skillOf` reads a path:
+  // every path from "<skill>/" up to "<skill>0", since "0" is the character after "/".
+  const ofSkill = Query.or(Query.eq(files.path, skill), Query.and(Query.gte(files.path, `${skill}/`), Query.lt(files.path, `${skill}0`)));
+  await rows(env.DB, Query.update(syncedSkills, {
+    deleted_at: Query.case()
+      .when(Query.exists(Query.select({ path: files.path }).pipe(
+        Query.from(files), Query.where(Query.and(Query.isNotNull(files.hash), ofSkill)))), null)
+      .else(Function.coalesce(syncedSkills.deleted_at, Date.now())),
+  }).pipe(Query.where(Query.eq(syncedSkills.skill, skill))));
   await refreshDashboards(env, ["files", "synced_skills"]);
 }
+
+/** The next value of the change counter `files.seq`, read in the statement that writes it so two writes never share one. */
+const nextSeq = () => {
+  const latest = Table.alias(files, "latest");
+  return Function.add(Function.coalesce(Query.scalar(Query.select({ seq: Function.max(latest.seq) }).pipe(Query.from(latest))), 0), 1);
+};
+
+/** The version of `path` held now, for a write that was refused. */
+const heldVersion = (env: Env, path: string) =>
+  firstRow(env.DB, Query.select({ hash: files.hash, edited_at: files.edited_at }).pipe(Query.from(files), Query.where(Query.eq(files.path, path))));
+
+/** A folder and skill as one string, to compare a reported skill with a recorded one. */
+const skillKey = (folder: string, skill: string): string => JSON.stringify([folder, skill]);
 
 /**
  * Revokes the device token the caller presented, with every session it started (`revokeDeviceToken`).

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { migratedDatabase } from "./d1";
+import { d1, migratedDatabase } from "./d1";
 import { dashboardPage } from "../src/pages";
 import { forwardSlackTokens, slackBotFrom, slackTarget } from "../src/slack";
 
@@ -47,9 +47,7 @@ function setup() {
   sql.query("INSERT INTO sessions VALUES ('session', 0, ?)").run(Date.now() + 60_000);
   sql.query("INSERT INTO machines (key, id, created_at) VALUES (?, 'one', 0), (?, 'two', 0)").run(ONE, TWO);
   sql.query("INSERT INTO device_tokens (token_hash, machine_key, created_at) VALUES ('device', ?, 0)").run(ONE);
-  const db = { prepare: (statement: string) => ({
-    bind: (...params: string[]) => ({ first: async () => sql.query(statement).get(...params) }),
-  }) };
+  const db = d1(sql);
   const daemon = socket(device);
   const dashboard = socket(session);
   const daemons = [daemon];

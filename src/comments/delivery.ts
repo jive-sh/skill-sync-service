@@ -1,3 +1,5 @@
+import { Function, Query } from "effect-qb";
+import { commentEvents, commentEventsByRow, deviceTokens, firstRow, onConflictDoNothing, storageRows } from "../database";
 import type { Env } from "../env";
 import type { Attachment } from "../hub";
 import { sha256Hex } from "../util";
@@ -29,16 +31,19 @@ export class CommentDelivery {
     this.routes = routes(env.COMMENT_SOURCES);
     const sql = ctx.storage.sql;
     if (this.routes.length) {
-      sql.exec("CREATE TABLE IF NOT EXISTS comment_events (id TEXT PRIMARY KEY, scope TEXT NOT NULL, event TEXT, sent_to TEXT, last_activity INTEGER NOT NULL)");
-      sql.exec("CREATE INDEX IF NOT EXISTS comment_pending ON comment_events(scope, last_activity) WHERE event IS NOT NULL");
+      storageRows(sql, Query.createTable(commentEvents, { ifNotExists: true }));
+      // A hub created before effect-qb has this index only over events still to deliver (WHERE event IS NOT NULL), which
+      // effect-qb cannot declare; one created since has it over every row. Each serves the pending-events query alike.
+      storageRows(sql, Query.createIndex(commentEvents, ["scope", "last_activity"], { name: "comment_pending", ifNotExists: true }));
     }
     this.publish = async (route, notice, identity) => {
       const owner = scope(route);
       const id = await sha256Hex(JSON.stringify([owner, identity]));
       const event = JSON.stringify({ type: "commentEvent", id, platform: route.platform, tenant: route.tenant, resource: route.resource,
         ...(route.platform === "discord" ? { bot: route.botId } : {}), ...notice });
-      const inserted = sql.exec("INSERT OR IGNORE INTO comment_events VALUES (?, ?, ?, NULL, 0)", id, owner, event);
-      if (inserted.rowsWritten) await this.flush(route, id);
+      const inserted = storageRows(sql, Query.insert(commentEvents, { id, scope: owner, event, sent_to: null, last_activity: 0 }).pipe(
+        onConflictDoNothing(["id"]), Query.returning({ id: commentEvents.id })));
+      if (inserted.length > 0) await this.flush(route, id);
     };
     this.drive = new DriveComments(ctx.storage, this.publish);
     const bots = this.routes.filter(r => r.platform === "discord");
@@ -80,7 +85,8 @@ export class CommentDelivery {
       }),
     ]);
     // A disconnection never expires unacknowledged work. Only compact acknowledged replay keys.
-    this.ctx.storage.sql.exec("DELETE FROM comment_events WHERE event IS NULL AND last_activity < ?", now - 7 * 86400000);
+    storageRows(this.ctx.storage.sql, Query.delete(commentEvents).pipe(
+      Query.where(Query.and(Query.isNull(commentEvents.event), Query.lt(commentEvents.last_activity, now - 7 * 86400000)))));
   }
 
   private async current(route: Route) {
@@ -89,10 +95,10 @@ export class CommentDelivery {
       .filter(s => (s.deserializeAttachment() as Attachment).kind === "daemon" && (s.deserializeAttachment() as Device).deviceHash === route.deviceHash));
     const before = select();
     if (!before) return;
-    const valid = await this.env.DB.prepare("SELECT 1 FROM device_tokens WHERE token_hash = ? AND machine_key = ?")
-      .bind(route.deviceHash, before.device.machineKey).first();
+    const valid = await firstRow(this.env.DB, Query.select({ token_hash: deviceTokens.token_hash }).pipe(Query.from(deviceTokens),
+      Query.where(Query.and(Query.eq(deviceTokens.token_hash, route.deviceHash), Query.eq(deviceTokens.machine_key, before.device.machineKey)))));
     const after = select();
-    if (valid && before.device.connection === after?.device.connection) return after;
+    if (valid !== undefined && before.device.connection === after?.device.connection) return after;
     return;
   }
 
@@ -100,15 +106,23 @@ export class CommentDelivery {
     const sql = this.ctx.storage.sql;
     const owner = scope(route);
     // Rotate attempts so an unavailable batch cannot strand later messages across reconnects.
-    const pending = () => sql.exec<{ id: string; event: string }>(
-      "SELECT id, event FROM comment_events WHERE scope = ? AND event IS NOT NULL " +
-      (id ? "AND id = ?" : "ORDER BY last_activity, rowid LIMIT 100"),
-      owner, ...(id ? [id] : [])).toArray();
+    const events = commentEventsByRow;
+    const select = Query.select({ id: events.id, event: events.event }).pipe(Query.from(events));
+    const waiting = Query.and(Query.eq(events.scope, owner), Query.isNotNull(events.event));
+    const pending = () => (id
+      ? storageRows(sql, select.pipe(Query.where(Query.and(waiting, Query.eq(events.id, id)))))
+      : storageRows(sql, select.pipe(Query.where(waiting), Query.orderBy(events.last_activity), Query.orderBy(events.rowid), Query.limit(100))))
+      .flatMap((row) => row.event === null ? [] : [{ id: row.id, event: row.event }]);
     if (!pending().length) return;
     const target = await this.current(route);
     if (!target) return;
     for (const event of pending()) {
-      sql.exec("UPDATE comment_events SET sent_to = ?, last_activity = max(last_activity + 1, ?) WHERE id = ?", target.device.connection, Date.now(), event.id);
+      // last_activity becomes max(last_activity + 1, now): later than before even if the clock is not.
+      const next = Function.add(commentEvents.last_activity, 1);
+      const now = Date.now();
+      storageRows(sql, Query.update(commentEvents, {
+        sent_to: target.device.connection, last_activity: Query.case().when(Query.gt(next, now), next).else(now),
+      }).pipe(Query.where(Query.eq(commentEvents.id, event.id))));
       target.socket.send(event.event);
     }
   }
@@ -117,9 +131,11 @@ export class CommentDelivery {
     for (const route of this.routes) {
       if (route.deviceHash !== device.deviceHash) continue;
       if ((await this.current(route))?.device.connection !== device.connection) return;
-      const result = this.ctx.storage.sql.exec("UPDATE comment_events SET event = NULL, last_activity = ? WHERE id = ? AND scope = ? AND sent_to = ? AND event IS NOT NULL",
-        Date.now(), id, scope(route), device.connection);
-      if (result.rowsWritten) return;
+      const acknowledged = storageRows(this.ctx.storage.sql, Query.update(commentEvents, { event: null, last_activity: Date.now() }).pipe(
+        Query.where(Query.and(Query.eq(commentEvents.id, id), Query.eq(commentEvents.scope, scope(route)),
+          Query.eq(commentEvents.sent_to, device.connection), Query.isNotNull(commentEvents.event))),
+        Query.returning({ id: commentEvents.id })));
+      if (acknowledged.length > 0) return;
     }
   }
 }

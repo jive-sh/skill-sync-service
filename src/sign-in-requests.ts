@@ -2,6 +2,8 @@ import {
   isMachineId, isMachineKey, isRetiredMachineKey, MACHINE_ID_RULE, MACHINE_NEEDS_ID_ERROR, signInClaimMessage, UPGRADE_REQUIRED_ERROR,
   type SignInClaim, type SignInClaimRequest, type SignInRequest, type SignInRequestCreated,
 } from "@jive-sh/skill-sync";
+import { Query, Table } from "effect-qb";
+import { batch, deviceTokens, firstRow, machines, signInRequests } from "./database";
 import type { Env } from "./env";
 import { verifyMachineSignature } from "./machines";
 import { randomToken } from "./session";
@@ -29,11 +31,13 @@ export async function createSignInRequest(request: Request, env: Env): Promise<R
   if (body.key === undefined && body.machine !== undefined) return json({ error: UPGRADE_REQUIRED_ERROR }, 426);
   if (typeof body.key === "string" && isRetiredMachineKey(body.key)) return json({ error: UPGRADE_REQUIRED_ERROR }, 426);
   if (typeof body.key !== "string" || !isMachineKey(body.key)) return json({ error: "key must be this computer's Jive machine key, from jive-daemon" }, 400);
-  const known = await env.DB.prepare("SELECT id, needs_id FROM machines WHERE key = ?").bind(body.key).first<{ id: string; needs_id: number }>();
+  const key = body.key;
+  const known = await firstRow(env.DB, Query.select({ id: machines.id, needs_id: machines.needs_id }).pipe(
+    Query.from(machines), Query.where(Query.eq(machines.key, key))));
   // A machine the service knows keeps its ID, and asking for one is refused: an ID changes only by a dashboard rename.
   // Any other machine, and one with no ID, must ask for a valid ID no machine has.
   let id: string;
-  if (known !== null && known.needs_id === 0) {
+  if (known !== undefined && known.needs_id === 0) {
     if (body.id !== undefined) {
       return json({ error: `this computer already has the ID "${known.id}": sign in without --id, and rename it on the dashboard` }, 409);
     }
@@ -42,7 +46,9 @@ export async function createSignInRequest(request: Request, env: Env): Promise<R
     if (body.id === undefined) return json({ error: MACHINE_NEEDS_ID_ERROR }, 400);
     if (typeof body.id !== "string" || !isMachineId(body.id)) return json({ error: `"${String(body.id)}" is not a machine ID: use ${MACHINE_ID_RULE}` }, 400);
     id = body.id;
-    if (await env.DB.prepare("SELECT 1 FROM machines WHERE id = ? AND key <> ?").bind(id, body.key).first() !== null) {
+    const holder = await firstRow(env.DB, Query.select({ key: machines.key }).pipe(
+      Query.from(machines), Query.where(Query.and(Query.eq(machines.id, id), Query.neq(machines.key, key))), Query.limit(1)));
+    if (holder !== undefined) {
       return json({ error: `the machine ID "${id}" is taken: sign in with \`skill-sync login --id <another ID>\`` }, 409);
     }
   }
@@ -50,10 +56,11 @@ export async function createSignInRequest(request: Request, env: Env): Promise<R
   const claimSecret = randomToken();
   const now = Date.now();
   const expiresAt = now + REQUEST_TTL_MS;
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM sign_in_requests WHERE expires_at < ?").bind(now),
-    env.DB.prepare("INSERT INTO sign_in_requests (request_id, claim_hash, machine_key, machine_id, expires_at) VALUES (?, ?, ?, ?, ?)")
-      .bind(requestId, await sha256Hex(claimSecret), body.key, id, expiresAt),
+  await batch(env.DB, [
+    Query.delete(signInRequests).pipe(Query.where(Query.lt(signInRequests.expires_at, now))),
+    Query.insert(signInRequests, {
+      request_id: requestId, claim_hash: await sha256Hex(claimSecret), machine_key: key, machine_id: id, expires_at: expiresAt,
+    }),
   ]);
   const created: SignInRequestCreated = { url: `${new URL(request.url).origin}/approve?request=${requestId}`, claimSecret, expiresAt };
   return json(created);
@@ -61,16 +68,19 @@ export async function createSignInRequest(request: Request, env: Env): Promise<R
 
 /** The machine ID an open request would sign in, for the page that approves it; undefined once it expired or was claimed. */
 export async function openSignInRequest(env: Env, requestId: string): Promise<{ readonly machineId: string } | undefined> {
-  const row = await env.DB.prepare("SELECT machine_id FROM sign_in_requests WHERE request_id = ? AND expires_at > ?")
-    .bind(requestId, Date.now()).first<{ machine_id: string }>();
-  return row === null ? undefined : { machineId: row.machine_id };
+  const row = await firstRow(env.DB, Query.select({ machine_id: signInRequests.machine_id }).pipe(
+    Query.from(signInRequests),
+    Query.where(Query.and(Query.eq(signInRequests.request_id, requestId), Query.gt(signInRequests.expires_at, Date.now())))));
+  return row === undefined ? undefined : { machineId: row.machine_id };
 }
 
 /** Marks an open request approved, after a passkey check. Returns the machine ID it signs in, or undefined when it is not open. */
 export async function approveSignInRequest(env: Env, requestId: string): Promise<string | undefined> {
-  const row = await env.DB.prepare(`UPDATE sign_in_requests SET approved_at = ?1 WHERE request_id = ?2 AND expires_at > ?1
-                                    RETURNING machine_id`).bind(Date.now(), requestId).first<{ machine_id: string }>();
-  return row === null ? undefined : row.machine_id;
+  const now = Date.now();
+  const row = await firstRow(env.DB, Query.update(signInRequests, { approved_at: now }).pipe(
+    Query.where(Query.and(Query.eq(signInRequests.request_id, requestId), Query.gt(signInRequests.expires_at, now))),
+    Query.returning({ machine_id: signInRequests.machine_id })));
+  return row?.machine_id;
 }
 
 /**
@@ -84,32 +94,39 @@ export async function claimSignInRequest(request: Request, env: Env): Promise<Re
   if (typeof body.signature !== "string") return json({ error: UPGRADE_REQUIRED_ERROR }, 426);
   const claimHash = await sha256Hex(body.claimSecret);
   const now = Date.now();
-  const open = await env.DB.prepare("SELECT machine_key FROM sign_in_requests WHERE claim_hash = ? AND expires_at > ?")
-    .bind(claimHash, now).first<{ machine_key: string }>();
-  if (open === null) return json({ state: "expired" } satisfies SignInClaim);
+  const open = await firstRow(env.DB, Query.select({ machine_key: signInRequests.machine_key }).pipe(
+    Query.from(signInRequests),
+    Query.where(Query.and(Query.eq(signInRequests.claim_hash, claimHash), Query.gt(signInRequests.expires_at, now)))));
+  if (open === undefined) return json({ state: "expired" } satisfies SignInClaim);
   if (!(await verifyMachineSignature({ key: open.machine_key, message: signInClaimMessage(body.claimSecret), signature: body.signature }))) {
     return json({ state: "refused", reason: "the claim was not signed with the key the sign-in named" } satisfies SignInClaim);
   }
-  const approved = await env.DB.prepare(`DELETE FROM sign_in_requests WHERE claim_hash = ? AND approved_at IS NOT NULL AND expires_at > ?
-                                         RETURNING machine_key, machine_id`).bind(claimHash, now).first<{ machine_key: string; machine_id: string }>();
-  if (approved === null) return json({ state: "pending" } satisfies SignInClaim);
+  const approved = await firstRow(env.DB, Query.delete(signInRequests).pipe(
+    Query.where(Query.and(
+      Query.eq(signInRequests.claim_hash, claimHash), Query.isNotNull(signInRequests.approved_at), Query.gt(signInRequests.expires_at, now))),
+    Query.returning({ machine_key: signInRequests.machine_key, machine_id: signInRequests.machine_id })));
+  if (approved === undefined) return json({ state: "pending" } satisfies SignInClaim);
   const token = randomToken();
+  const existing = Table.alias(machines, "existing");
   try {
-    await env.DB.batch([
+    await batch(env.DB, [
       // A new machine, or a known one with no ID, takes the ID it asked for; the UNIQUE on `machines.id` refuses it if
       // another machine took it meanwhile. A known machine with an ID keeps it. Two statements rather than an upsert:
       // a known machine's row repeats its own ID, which the UNIQUE on `id` could refuse before the upsert's key conflict.
-      env.DB.prepare("INSERT INTO machines (key, id, created_at) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM machines WHERE key = ?1)")
-        .bind(approved.machine_key, approved.machine_id, now),
-      env.DB.prepare("UPDATE machines SET id = ?, needs_id = 0 WHERE key = ? AND needs_id = 1").bind(approved.machine_id, approved.machine_key),
-      env.DB.prepare("INSERT INTO device_tokens (token_hash, machine_key, created_at) VALUES (?, ?, ?)")
-        .bind(await sha256Hex(token), approved.machine_key, now),
+      Query.insert(machines).pipe(Query.from(Query.select({
+        key: Query.literal(approved.machine_key), id: Query.literal(approved.machine_id), created_at: Query.literal(now),
+      }).pipe(Query.where(Query.not(Query.exists(Query.select({ key: existing.key }).pipe(
+        Query.from(existing), Query.where(Query.eq(existing.key, approved.machine_key))))))))),
+      Query.update(machines, { id: approved.machine_id, needs_id: 0 }).pipe(
+        Query.where(Query.and(Query.eq(machines.key, approved.machine_key), Query.eq(machines.needs_id, 1)))),
+      Query.insert(deviceTokens, { token_hash: await sha256Hex(token), machine_key: approved.machine_key, created_at: now }),
     ]);
   } catch (cause) {
     if (!String(cause).includes("UNIQUE constraint failed: machines.id")) throw cause;
     return json({ state: "refused", reason: `the machine ID "${approved.machine_id}" was taken while this sign-in waited: sign in with \`skill-sync login --id <another ID>\`` } satisfies SignInClaim);
   }
-  const machine = await env.DB.prepare("SELECT id FROM machines WHERE key = ?").bind(approved.machine_key).first<{ id: string }>();
+  const machine = await firstRow(env.DB, Query.select({ id: machines.id }).pipe(
+    Query.from(machines), Query.where(Query.eq(machines.key, approved.machine_key))));
   const claim: SignInClaim = { state: "approved", token, id: machine?.id ?? approved.machine_id };
   return json(claim);
 }
