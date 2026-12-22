@@ -14,8 +14,8 @@ const hello = { method: "initialize", params: { protocolVersion: "2025-11-25", c
 /** A machine key for an ID in these tests: any 43 base64url characters, derived from the ID so each machine has its own. */
 const keyOf = (id: string) => (id.replace(/[^a-z0-9]/g, "") + "K".repeat(43)).slice(0, 43);
 
-async function setup() {
-  const db = migratedDatabase();
+async function setup(input: Parameters<typeof migratedDatabase>[0] = {}) {
+  const db = migratedDatabase(input);
   const DB = d1(db);
   const connections: ReturnType<typeof socket>[] = [];
   const ctx = {
@@ -110,30 +110,52 @@ test("tool discovery hides writes and unrelated workflows, malformed and unautho
 const submit = { workflow: other, requestId: "same", event: "example", fields: { x: true } };
 test("<machine ID>.<workflow> routes to that machine's daemon by key, which is sent the workflow alone", async () => {
   const { hub, a, b, issue, call } = await setup();
-  const { token, id } = await issue("approval", [workflow, other]);
-  expect((await call(token, "submit_event", submit)).isError).toBeTrue();
-  expect((await call(token, "submit_event", { ...submit, direct: true })).isError).toBeTrue();
-  const pending = call(token, "submit_event", { ...submit, approval: "decision" });
+  const { token, id } = await issue("direct", [workflow, other]);
+  const pending = call(token, "submit_event", submit);
   await Bun.sleep(10);
   expect(a.sent).toEqual([]);
   expect(b.sent).toHaveLength(1);
   const sent = b.sent[0];
   expect(sent).toEqual({
     type: "workflowRequest", id: expect.any(String), clientId: id, workflow: "inbox", operation: "submitEvent",
-    args: { event: submit.event, fields: submit.fields, requestId: submit.requestId, approval: "decision" },
+    args: { event: submit.event, fields: submit.fields, requestId: submit.requestId }, direct: true,
   });
   const ack = { type: "workflowResult", id: sent.id, ok: true, value: "done" };
   hub.receive(a.owner, { ...ack, value: "wrong" });
   hub.receive({ ...b.owner, connection: "new" }, { ...ack, value: "stale" });
   hub.receive(b.owner, ack);
   expect(JSON.stringify(await pending)).toContain("done");
-  const direct = await issue("direct", [other]);
-  const again = call(direct.token, "submit_event", submit);
+  const again = call(token, "submit_event", submit);
   await Bun.sleep(10);
-  expect(b.sent[1].direct).toBeTrue();
-  expect(b.sent[1].clientId).toBe(direct.id);
   hub.receive(b.owner, { ...ack, id: b.sent[1].id, ok: false, error: "declined" });
   expect((await again).isError).toBeTrue();
+});
+
+test("only a client with direct access submits, and no access level takes an approval", async () => {
+  const { a, b, admin, issue, call } = await setup();
+  expect((await admin({ action: "issue", name: "demo", access: "approval", workflows: [other] })).status).toBe(400);
+  const reader = await issue("read", [other]);
+  const direct = await issue("direct", [other]);
+  for (const attempt of [
+    { token: reader.token, args: submit },
+    { token: reader.token, args: { ...submit, direct: true } },
+    { token: direct.token, args: { ...submit, approval: "decision" } },
+  ]) expect((await call(attempt.token, "submit_event", attempt.args)).isError).toBeTrue();
+  expect(a.sent.concat(b.sent)).toEqual([]);
+});
+
+test("a client from when submissions took an approval still reads its workflows, and can no longer submit", async () => {
+  const token = "ssmcp_" + "a".repeat(64);
+  const { b, admin, post, call } = await setup({ before: { migration: "0004_remove_mcp_approval.sql", sql: `
+    INSERT INTO machines(key,id,created_at) VALUES('${keyOf("other")}','other',0);
+    INSERT INTO mcp_clients(id,token_hash,name,access,created_at) VALUES('old','${await sha256Hex(token)}','demo','approval',0);
+    INSERT INTO mcp_client_workflows(client_id,machine_key,workflow,device_hash) VALUES('old','${keyOf("other")}','inbox','other-hash');
+  ` } });
+  expect((await (await admin()).json() as { clients: unknown[] }).clients).toEqual([{ id: "old", name: "demo", access: "read", created_at: 0, workflows: [other] }]);
+  expect(JSON.stringify(await call(token, "list"))).toContain(other);
+  expect(await (await post(token, { method: "tools/list" })).text()).not.toContain("workflows_submit_event");
+  expect((await call(token, "submit_event", { ...submit, approval: "decision" })).isError).toBeTrue();
+  expect(b.sent).toEqual([]);
 });
 
 test("hyphens in machine IDs and workflows cannot collide: each ID names one machine and one workflow", async () => {

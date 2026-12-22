@@ -18,14 +18,14 @@ const id = z.string().min(1).max(256);
 const workflow = z.string().min(3).max(200).refine((value) => parseWorkflowId(value) !== undefined, "Expected <machine ID>.<workflow>");
 const catalog = z.array(z.object({ workflow: z.string().refine(isWorkflowSlug), name: id, description: z.string() })).max(256);
 type Entry = z.infer<typeof catalog>[number];
-const access = z.enum(["read", "approval", "direct"]);
+const access = z.enum(["read", "direct"]);
 const edit = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("revoke"), id: z.uuid() }),
   z.strictObject({ action: z.literal("issue"), name: z.string().trim().min(1).max(80), access,
     workflows: z.array(workflow).min(1).max(128) }),
 ]);
 type Grant = { id: string; access: z.infer<typeof access> };
-const isAccess = Schema.is(Schema.Literals(["read", "approval", "direct"]));
+const isAccess = Schema.is(Schema.Literals(["read", "direct"]));
 /** A client's workflow, stored by machine key: a rename of the machine changes the ID shown, never the binding. */
 type Binding = { machine_key: string; workflow: string; device_hash: string };
 type Operation = "describe" | "listTasks" | "getTask" | "submitEvent";
@@ -165,7 +165,6 @@ export class WorkflowHub {
     const target = (await this.routes(grant)).find(r => r.view.id === workflow);
     if (!target) return failed(unavailable);
     const direct = operation === "submitEvent" && grant.access === "direct";
-    if (operation === "submitEvent" && !direct && (grant.access !== "approval" || !args.approval)) return failed("Approval required.");
     const request = crypto.randomUUID();
     // The daemon was chosen by its key; it is sent the slug alone.
     const message = JSON.stringify({ type: "workflowRequest", id: request, workflow: target.entry.workflow, operation, args, clientId: grant.id, ...(direct && { direct }) });
@@ -195,7 +194,7 @@ export class WorkflowHub {
     const bearer = /^Bearer (ssmcp_[0-9a-f]{64})$/i.exec(request.headers.get("authorization") ?? "");
     const client = bearer && await firstRow(this.env.DB, Query.select({ id: mcpClients.id, access: mcpClients.access }).pipe(
       Query.from(mcpClients), Query.where(Query.eq(mcpClients.token_hash, await sha256Hex(bearer[1]!)))));
-    // Stored only from a validated issue request, so a level outside the three is a corrupt row, and refused.
+    // Stored only from a validated issue request, so any other level is a corrupt row, and refused.
     const grant: Grant | undefined = client && isAccess(client.access) ? { id: client.id, access: client.access } : undefined;
     if (!grant) return new Response(null, { status: 401, headers: { "www-authenticate": 'Bearer realm="skill-sync"' } });
     if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
@@ -222,10 +221,9 @@ export class WorkflowHub {
     server.registerTool("workflows_get_task", {
       description: "Read a workflow task.", annotations: read, inputSchema: z.strictObject({ workflow, task: id }),
     }, args => invoke("getTask", args));
-    if (grant.access !== "read") server.registerTool("workflows_submit_event", {
-      description: "Submit a workflow event. Reuse requestId and identical fields when retrying. Use the approval supplied for this action.",
-      inputSchema: z.strictObject({ workflow, event: id, fields: z.record(z.string(), z.unknown()), requestId: id,
-        approval: grant.access === "direct" ? id.optional() : id }),
+    if (grant.access === "direct") server.registerTool("workflows_submit_event", {
+      description: "Submit a workflow event. Reuse requestId and identical fields when retrying.",
+      inputSchema: z.strictObject({ workflow, event: id, fields: z.record(z.string(), z.unknown()), requestId: id }),
     }, args => invoke("submitEvent", args));
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: maxSize,

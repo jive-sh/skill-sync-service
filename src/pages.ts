@@ -771,14 +771,13 @@ export function mcpPage(): Response {
     <h1>MCP clients</h1>
     <p>Use the remote endpoint <code id="endpoint"></code> with a dedicated bearer token for each client.</p>
     <form id="issue">
-      <label>Client name <input name="name" required maxlength="80" placeholder="Claude Tag"></label>
+      <label>Client name <input name="name" required maxlength="80" placeholder="Claude Code"></label>
       <fieldset><legend>Available workflows</legend><div id="workflows">Loading…</div></fieldset>
       <label>Access <select name="access">
         <option value="read">Read only</option>
-        <option value="approval">Read and submit with approval</option>
         <option value="direct">Read and submit directly</option>
       </select></label>
-      <p>For shared channels, use read only or require approval. Direct access permits submissions without an approval when the workflow allows it.</p>
+      <p>For shared channels, use read only. Direct access submits events with no approval from you.</p>
       <button>Create token</button>
     </form>
     <p role="status" id="status"></p>
