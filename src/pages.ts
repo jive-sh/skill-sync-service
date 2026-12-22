@@ -777,7 +777,7 @@ export function mcpPage(): Response {
         <option value="read">Read only</option>
         <option value="direct">Read and submit directly</option>
       </select></label>
-      <p>For shared channels, use read only. Direct access submits events with no approval from you.</p>
+      <p>For shared channels, use read only. Direct access submits events without your approval.</p>
       <button>Create token</button>
     </form>
     <p role="status" id="status"></p>

@@ -37,7 +37,7 @@ existing connection. No computer needs an inbound port.
    daemon advertises. Each ID is `<machine ID>.<workflow>`, for example `panda.pr-watch`. Renaming a
    computer on the dashboard renames its workflow IDs; the client keeps its access to them.
 3. Choose **Read only** for discovery and for a shared agent. Reserve **Read and submit directly** for
-   trusted automation: it submits any event of the selected workflows, with no approval from you.
+   trusted automation: it submits any event of the selected workflows, without your approval.
 4. Select **Create token**. Store the token in the client’s credential manager. The dashboard shows
    it once. Use Streamable HTTP at `https://skill-sync.jive.sh/mcp` with an `Authorization` header
    consisting of `Bearer`, a space and the token. Keep it out of chat, URLs and logs.
