@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { deploymentCredentials } from "../ci/deploy";
+import { deploymentCredentials, waitForD1Access } from "../ci/deploy";
 
 const env = { ACTIONS_ID_TOKEN_REQUEST_URL: "https://example.test/id?job=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "job" };
 const variables = { CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "test_value" };
@@ -40,4 +40,37 @@ test("no static credential fallback, redirects to another host or exposure of re
 test("a connector refusal reports the reason without dumping the response", async () => {
   const denied = fake(origin, { status: "refused", reason: "No deployment grant", unrelated: "private" });
   await expect(denied.run()).rejects.toThrow(/^Jive deployment refused for jive-skill-sync\. No deployment grant$/);
+});
+
+/** Cloudflare's D1 query endpoint answering each request with the next status, on a clock only `sleep` moves. */
+function cloudflare(statuses: number[]) {
+  const calls: Request[] = [];
+  const sleeps: number[] = [];
+  let clock = 0;
+  const wait = (timeoutMs: number) => waitForD1Access(
+    { accountId: "a".repeat(32), token: "fresh", databaseId: "db-1", timeoutMs, intervalMs: 2000 },
+    (async (url: string, options: RequestInit) => {
+      calls.push(new Request(url, options));
+      return new Response("{}", { status: statuses[Math.min(calls.length - 1, statuses.length - 1)] });
+    }) as typeof fetch,
+    async (ms) => { sleeps.push(ms); clock += ms; },
+    () => clock);
+  return { calls, sleeps, wait };
+}
+
+test("the deploy waits until Cloudflare accepts the new token for D1", async () => {
+  const d1 = cloudflare([403, 403, 200]);
+  await d1.wait(60000);
+  expect(d1.calls).toHaveLength(3);
+  expect(d1.sleeps).toEqual([2000, 2000]);
+  expect(d1.calls[0]!.url).toBe(`https://api.cloudflare.com/client/v4/accounts/${"a".repeat(32)}/d1/database/db-1/query`);
+  expect(d1.calls[0]!.headers.get("authorization")).toBe("Bearer fresh");
+  expect(await d1.calls[0]!.json()).toEqual({ sql: "SELECT 1" });
+});
+
+test("a token D1 never accepts fails the deploy once the wait is over", async () => {
+  const d1 = cloudflare([403]);
+  await expect(d1.wait(6000)).rejects.toThrow("The deploy token never became usable for D1: Cloudflare still refused it after 6 s (HTTP 403).");
+  expect(d1.calls).toHaveLength(4);
+  expect(d1.sleeps).toEqual([2000, 2000, 2000]);
 });

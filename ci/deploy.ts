@@ -52,10 +52,41 @@ export async function deploymentCredentials(connection: string, environment: Nod
   return issued.data.variables;
 }
 
+/**
+ * Waits until Cloudflare lets `token` query the D1 database, asking again every `intervalMs` until `timeoutMs` has
+ * passed. A token the connector has just made can be refused by D1 for a few seconds (Authentication error 10000)
+ * although it carries D1 Write, so applying migrations at once can fail.
+ */
+export async function waitForD1Access(input: {
+  readonly accountId: string; readonly token: string; readonly databaseId: string;
+  readonly timeoutMs: number; readonly intervalMs: number;
+}, send = fetch, sleep = (ms: number) => Bun.sleep(ms), now = Date.now): Promise<void> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${input.accountId}/d1/database/${input.databaseId}/query`;
+  const deadline = now() + input.timeoutMs;
+  for (;;) {
+    const refusal = await send(url, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+      headers: { Authorization: "Bearer " + input.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ sql: "SELECT 1" }),
+    }).then((response) => response.ok ? undefined : "HTTP " + response.status, (cause: unknown) => String(cause));
+    if (refusal === undefined) return;
+    if (now() + input.intervalMs > deadline) {
+      throw Error("The deploy token never became usable for D1: Cloudflare still refused it after " + input.timeoutMs / 1000 + " s (" + refusal + ").");
+    }
+    console.log("Cloudflare does not accept the new deploy token for D1 yet (" + refusal + "); asking again in " + input.intervalMs / 1000 + " s.");
+    await sleep(input.intervalMs);
+  }
+}
+
 if (import.meta.main) {
   // This ID selects the Jive account. Only the signed deploy job has a grant on this Worker.
   const variables = await deploymentCredentials("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft", process.env);
   console.log("::add-mask::" + variables.CLOUDFLARE_API_TOKEN);
+  const { default: wrangler } = await import("../wrangler.jsonc");
+  const database = z.object({ d1_databases: z.array(z.object({ database_id: z.string() })).length(1) }).parse(wrangler).d1_databases[0]!;
+  // Well inside the token's 5 minutes, leaving time for the migrations and the deploy.
+  await waitForD1Access({ accountId: variables.CLOUDFLARE_ACCOUNT_ID, token: variables.CLOUDFLARE_API_TOKEN,
+    databaseId: database.database_id, timeoutMs: 60_000, intervalMs: 2_000 });
   const env: NodeJS.ProcessEnv = { ...process.env, ...variables };
   delete env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   delete env.ACTIONS_ID_TOKEN_REQUEST_URL;
