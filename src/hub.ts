@@ -335,12 +335,15 @@ export class Hub extends DurableObject<Env> {
       this.toDaemons(change.machineKey, { type: "setDiscordBotToken", token });
       return;
     } else if (change.type === "renameMachine") {
-      // Everything is stored under the machine's key, so a rename changes `machines` alone, and nothing goes to the daemon.
-      const { refused } = await renameMachine(this.env, { key: change.machineKey, id: typeof change.id === "string" ? change.id.trim() : "" });
+      // Everything is stored under the machine's key, so a rename changes `machines` alone. The daemon is told the new ID,
+      // which it names itself by from then on, the skill refinement worker's label included.
+      const id = typeof change.id === "string" ? change.id.trim() : "";
+      const { refused } = await renameMachine(this.env, { key: change.machineKey, id });
       if (refused !== undefined) {
         send(ws, { type: "machineRenameRefused", machineKey: change.machineKey, reason: refused } satisfies MachineRenameRefused);
         return;
       }
+      this.toDaemons(change.machineKey, { type: "renamed", id });
       await this.invalidate(["machines"]);
       await this.broadcast();
       return;

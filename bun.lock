@@ -8,7 +8,7 @@
         "@cfworker/json-schema": "4.1.9",
         "@cloudflare/workers-types": "^4.20250204.0",
         "@happy-dom/global-registrator": "21.0.4",
-        "@jive-sh/skill-sync": "^0.34.0",
+        "@jive-sh/skill-sync": "^0.36.0",
         "@jive-sh/workflow-platform": "^0.7.0",
         "@modelcontextprotocol/sdk": "1.32.3",
         "@simplewebauthn/server": "^14.0.3",
@@ -188,17 +188,17 @@
 
     "@img/sharp-win32-x64": ["@img/sharp-win32-x64@0.35.5", "", { "os": "win32", "cpu": "x64" }, "sha512-x76eH0vEiHlcMQu8Y8IenntaACtddpT6W0wmXtWrnKcnKI7ME5DdgqhAD6SEWOEl1v2zDvkZDhFA9KnURwpfqg=="],
 
-    "@jive-sh/skill-sync": ["@jive-sh/skill-sync@0.34.0", "", { "dependencies": { "@agentclientprotocol/claude-agent-acp": "0.118.1", "@agentclientprotocol/codex-acp": "2.16.1" }, "optionalDependencies": { "@jive-sh/skill-sync-darwin-arm64": "npm:@jive-sh/skill-sync@0.34.0-latest-darwin-arm64", "@jive-sh/skill-sync-darwin-x64": "npm:@jive-sh/skill-sync@0.34.0-latest-darwin-x64", "@jive-sh/skill-sync-linux-arm64": "npm:@jive-sh/skill-sync@0.34.0-latest-linux-arm64", "@jive-sh/skill-sync-linux-x64": "npm:@jive-sh/skill-sync@0.34.0-latest-linux-x64", "@jive-sh/skill-sync-windows-x64": "npm:@jive-sh/skill-sync@0.34.0-latest-windows-x64" }, "peerDependencies": { "effect": "^4.0.0", "typescript": "^5.9.3" }, "bin": { "skill-sync": "bin/skill-sync", "skill-sync-daemon": "bin/skill-sync-daemon" } }, "sha512-pXoNGGAynDdee8jf3RBgvY13/fD8uJkZwGhNIS5WuVKfhUw59yOLpqOieWLOsoUomDSw0NnI8CH6UUO6yDBkdg=="],
+    "@jive-sh/skill-sync": ["@jive-sh/skill-sync@0.36.0", "", { "dependencies": { "@agentclientprotocol/claude-agent-acp": "0.118.1", "@agentclientprotocol/codex-acp": "2.16.1" }, "optionalDependencies": { "@jive-sh/skill-sync-darwin-arm64": "npm:@jive-sh/skill-sync@0.36.0-latest-darwin-arm64", "@jive-sh/skill-sync-darwin-x64": "npm:@jive-sh/skill-sync@0.36.0-latest-darwin-x64", "@jive-sh/skill-sync-linux-arm64": "npm:@jive-sh/skill-sync@0.36.0-latest-linux-arm64", "@jive-sh/skill-sync-linux-x64": "npm:@jive-sh/skill-sync@0.36.0-latest-linux-x64", "@jive-sh/skill-sync-windows-x64": "npm:@jive-sh/skill-sync@0.36.0-latest-windows-x64" }, "peerDependencies": { "effect": "^4.0.0", "typescript": "^5.9.3" }, "bin": { "skill-sync": "bin/skill-sync", "skill-sync-daemon": "bin/skill-sync-daemon" } }, "sha512-/nqrqtDlMx4FD4VXalysSFHv+A5FaMQIQG0eg5qdm4/TXefAoUq2cBOgBhJh4yJl7YTQe3SQkiRZWJrmsSulxg=="],
 
-    "@jive-sh/skill-sync-darwin-arm64": ["@jive-sh/skill-sync@0.34.0-latest-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-kidbjszL+e2Q/+8lxpZOk8Xnbt3Xsg/jnnG1+Msw+UFRchTlsIEVoIALS6EEuoONe/KN+2Fx/e4KR3kbao41VQ=="],
+    "@jive-sh/skill-sync-darwin-arm64": ["@jive-sh/skill-sync@0.36.0-latest-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-SXXYnjAW/vntChXSjn9hvl3aI7KxHmaKdizMOien2PiLciCjCl98BF70e5Gf+8pahIn6rl2P6tVaQtjQ700M+A=="],
 
-    "@jive-sh/skill-sync-darwin-x64": ["@jive-sh/skill-sync@0.34.0-latest-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-Q3dR/E2yhN38p3bmwH+xtmWhZiRs7/3eiwkD2KOmb4l3u9yQABSdb6PFBjV1vwHB4eE8ngCekLt2iq4X2Itl7w=="],
+    "@jive-sh/skill-sync-darwin-x64": ["@jive-sh/skill-sync@0.36.0-latest-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-zmEmXgUhV47Z9K5eYL6hsqCe/PCAwj8h/vKj01IsqgSf7gDEyV8LF8NseWzXw8GiB0Ddjugr6VOwgAD1iQ28lQ=="],
 
-    "@jive-sh/skill-sync-linux-arm64": ["@jive-sh/skill-sync@0.34.0-latest-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-WKdgqt4nsS4ivawspLQp8sjWztVptTwi0ufV0WUXSLTNv1AQxgQ7kKIB0CkBLYChvW2/2uIo503yhVfng2lDyQ=="],
+    "@jive-sh/skill-sync-linux-arm64": ["@jive-sh/skill-sync@0.36.0-latest-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-NrmhHbWCJDsxUWaNkx5h12c+AmI1HsyW8is6vtNnXVHmI+jWi7AUDSqeHWvAKRdJPMh3Hlzmlu8OQq+BrRXNQQ=="],
 
-    "@jive-sh/skill-sync-linux-x64": ["@jive-sh/skill-sync@0.34.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-/JyAb+frp5rPuIfaWZhhlgYSMQ8V1COpwvNUMtAAjwAS/SsvrOlWtvESBrwzx2CnPbGcGxbEDQfOclySuklRDQ=="],
+    "@jive-sh/skill-sync-linux-x64": ["@jive-sh/skill-sync@0.36.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-OtPMhVy1bkVK/AqDk06Lqs5t9kqxpZl4eol+GVDwLfYCECwEQwp0YueCbjqZl4QYznAnM9yRzKcRYGl1INY3yA=="],
 
-    "@jive-sh/skill-sync-windows-x64": ["@jive-sh/skill-sync@0.34.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-j0V62lc5epqGU5c/bYIy/vgC9EtmWETjtx18Z/q+GLml+56r4+a9EMRscAWaSkxCc5x5eyF3uqP08DvdnXQ7Tw=="],
+    "@jive-sh/skill-sync-windows-x64": ["@jive-sh/skill-sync@0.36.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-9e+lAXxwWvLGKE7whL8Nuljq/Ju3/uWdf1SbGCwBrwiZlyFFNILHxMUl/K3nfp3admLiHrOa8a7Y7dCa/B0NpQ=="],
 
     "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@0.7.0", "", { "peerDependencies": { "effect": "^4.0.0" } }, "sha512-P1P8PXYwOjWzgf+UvYFPRoc+8xswPM8JlMbPWJF/oh6wusV+ecnyW2//zBKihKu0LdhIfL1SBxvY+o7q0lrYUg=="],
 
