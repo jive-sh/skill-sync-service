@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { generateKeyPairSync, sign } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { MACHINE_KEY_HEADER, machineKeyMessage, signInClaimMessage } from "@jive-sh/skill-sync";
 import { authorizeMachine, machineKeyOf, registerMachineKey, renameMachine, verifyMachineSignature } from "../src/machines";
 import { approveSignInRequest, claimSignInRequest, createSignInRequest, openSignInRequest } from "../src/sign-in-requests";
@@ -48,6 +49,17 @@ async function legacyDatabase() {
       '[{"id":"alex-pr-watch","machine":"alex","deviceHash":"${hash}"}]', 0);
   ` } });
 }
+
+// D1 runs SQLite with tighter limits than the SQLite these tests use (https://developers.cloudflare.com/d1/platform/limits/):
+// a compound SELECT over five terms passed here and failed the production migration.
+test("every migration statement stays within D1's limits", () => {
+  const folder = new URL("../migrations/", import.meta.url);
+  const statements = readdirSync(folder).filter((name) => name.endsWith(".sql"))
+    .flatMap((file) => readFileSync(new URL(file, folder), "utf8").split(";").map((statement) => ({ file, statement })));
+  const overLimit = statements.filter(({ statement }) =>
+    1 + (statement.match(/\b(UNION|INTERSECT|EXCEPT)\b/gi)?.length ?? 0) > 5 || Buffer.byteLength(statement) > 100_000);
+  expect(overLimit).toEqual([]);
+});
 
 test("migration 0002 gives each machine an ID from the name the dashboard showed, and keys every row", async () => {
   const db = await legacyDatabase();

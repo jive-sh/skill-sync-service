@@ -22,18 +22,19 @@ CREATE TABLE machines (
   created_at INTEGER NOT NULL
 );
 
--- Every machine name anywhere, with the dashboard name it had, if any.
+-- Every machine name anywhere, with the dashboard name it had, if any. One INSERT per table: D1 allows at most five
+-- terms in a compound SELECT (https://developers.cloudflare.com/d1/platform/limits/).
 CREATE TABLE machine_names_to_migrate (name TEXT PRIMARY KEY, shown TEXT);
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT machine FROM device_tokens;
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT machine FROM folders;
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT machine FROM skills;
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT machine FROM account_readings;
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT machine FROM session_first_reports;
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT machine FROM machine_refinements;
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT updated_by FROM files;
+INSERT OR IGNORE INTO machine_names_to_migrate (name) SELECT machine FROM machine_names_before_keys;
 INSERT OR IGNORE INTO machine_names_to_migrate (name)
-  SELECT machine FROM device_tokens
-  UNION SELECT machine FROM folders
-  UNION SELECT machine FROM skills
-  UNION SELECT machine FROM account_readings
-  UNION SELECT machine FROM session_first_reports
-  UNION SELECT machine FROM machine_refinements
-  UNION SELECT updated_by FROM files
-  UNION SELECT machine FROM machine_names_before_keys
-  UNION SELECT json_extract(binding.value, '$.machine') FROM mcp_clients, json_each(mcp_clients.bindings) AS binding;
+  SELECT json_extract(binding.value, '$.machine') FROM mcp_clients, json_each(mcp_clients.bindings) AS binding;
 DELETE FROM machine_names_to_migrate WHERE name IS NULL;
 UPDATE machine_names_to_migrate
   SET shown = (SELECT replace(lower(trim(old.name)), ' ', '-') FROM machine_names_before_keys AS old WHERE old.machine = machine_names_to_migrate.name);
