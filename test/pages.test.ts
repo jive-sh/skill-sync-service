@@ -76,7 +76,7 @@ beforeAll(() => {
   FakeSocket.last!.onopen!();
 });
 afterAll(async () => {
-  const { refinementRoot } = await import("../src/client/refinement-tab.tsx");
+  const { refinementRoot } = await import("../src/client/refinement.tsx");
   refinementRoot?.unmount();
   await new Promise<void>(resolve => setImmediate(resolve));
   await GlobalRegistrator.unregister();
@@ -123,13 +123,15 @@ test("Workflows uses the dashboard computer list and only refreshes the graph fo
 });
 
 test("the Skill refinement tab heads each computer with its ID, or No ID, and never its key", async () => {
+  document.getElementById("tab-refinement")!.hidden = false;
   deliver(notRunning(NAMED));
   deliver(notRunning(NO_ID));
   // The tab's two imports from the platform are only drawn for a running workflow; these reports are not running.
   // The platform's dashboard, drawn for a running workflow, stands in as its header, recording where it would fetch figures.
   const figuresUrls: string[] = [];
   mock.module("@jive-sh/workflow-platform/dashboard", () => ({
-    WorkflowsDashboard: (props: { header: unknown; figuresUrl: (workflow: string) => string }) => {
+    WorkflowsDashboard: (props: { header: unknown; figuresUrl: (workflow: string) => string; renderSteps: unknown }) => {
+      expect(typeof props.renderSteps).toBe("function");
       figuresUrls.push(props.figuresUrl("pr-watch"));
       return props.header;
     },
@@ -137,7 +139,7 @@ test("the Skill refinement tab heads each computer with its ID, or No ID, and ne
   mock.module("@jive-sh/workflow-platform/dashboard/dashboard.css", () => ({}));
   deliver({ type: "refinement", machineKey: NAMED, reportedAt: 0,
     refinement: { state: "running", data: { view: { workflows: [] }, figures: {} } } });
-  await import("../src/client/refinement-tab.tsx");
+  await import("../src/client/refinement.tsx");
   await settle();
   const tab = document.getElementById("refinement")!;
   const headings = [...tab.querySelectorAll("strong")].map((heading) => heading.textContent);
@@ -145,6 +147,10 @@ test("the Skill refinement tab heads each computer with its ID, or No ID, and ne
   expectNoKey(tab.innerHTML);
   // Its figures are asked for by the computer's ID, never its key.
   expect(new Set(figuresUrls)).toEqual(new Set(["/dashboard/refinement-figures?machine=panda&workflow=pr-watch"]));
+  document.getElementById("tab-refinement")!.hidden = true;
+  deliver(snapshot);
+  await settle();
+  expect(tab.childElementCount).toBe(0);
 });
 
 test("no other page holds a machine key", () => {

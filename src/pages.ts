@@ -160,7 +160,7 @@ document.getElementById("go").onclick = async () => {
  *   Codex's and Grok's), each folder one line with its checkbox and counts, opening to its skills and their files.
  * - Workflows: read-only diagrams from the selected computer, loaded on demand from /workflows.js.
  * - Skill refinement: each computer's skill refinement workflow, drawn by `@jive-sh/workflow-platform`'s dashboard
- *   (`client/refinement-tab.tsx`, bundled to `/refinement.js` and loaded when the tab first opens).
+ *   (`client/refinement.tsx`, bundled to `/refinement.js` and loaded when the tab first opens).
  *
  * Fed by one WebSocket that receives a full snapshot on every change, so the page never has to reconcile
  * partial updates; each computer's refinement report comes on it separately, as it changes. Built with DOM calls rather than HTML strings: machine names, paths and skill names
@@ -672,7 +672,8 @@ const refinementListeners = new Set();
 const refinementChanged = () => { for (const listener of refinementListeners) listener(); };
 /** What the Skill refinement tab (/refinement.js) reads; it holds no connection of its own. */
 window.skillSyncRefinement = {
-  current: () => ({ refinements: [...refinements.values()].sort((a, b) => nameOf(a.machineKey).localeCompare(nameOf(b.machineKey))),
+  current: () => ({ active: !document.getElementById("tab-refinement").hidden,
+    refinements: [...refinements.values()].sort((a, b) => nameOf(a.machineKey).localeCompare(nameOf(b.machineKey))),
     machines: snapshot?.machines ?? [], machineIds: snapshot?.machineIds ?? {} }),
   subscribe: (listener) => { refinementListeners.add(listener); return () => refinementListeners.delete(listener); },
   setLimit: async (machine, change) => {
@@ -705,6 +706,7 @@ function showTab() {
     document.querySelector("[data-tab='" + name + "']").setAttribute("aria-selected", String(name === tab));
   }
   workflowsChanged();
+  refinementChanged();
   if (tab === "workflows" && !workflowsLoaded) {
     workflowsLoaded = true;
     const version = "?v=" + encodeURIComponent(VERSION);

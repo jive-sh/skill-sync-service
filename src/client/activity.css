@@ -1,0 +1,10 @@
+.workflow-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap; margin: 10px 0; font-size: 13px;
+}
+.workflow-bar button {
+  border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: inherit;
+  padding: 6px 10px; font: inherit; cursor: pointer;
+}
+.workflow-bar button:hover { background: var(--line); }
+.workflow-bar button:disabled { cursor: default; }

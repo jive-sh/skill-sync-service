@@ -11,16 +11,18 @@
  * Both dashboard imports are file paths that `src/client/tsconfig.json` names: the platform's release leaves its dashboard
  * out of its exports, and its README says hosts name the two files this way until its build exports them.
  */
-import { WorkflowsDashboard, type WorkflowsPageData } from "@jive-sh/workflow-platform/dashboard";
+import { WorkflowsDashboard, type WorkflowsPageData, type WorkflowsDashboardProps } from "@jive-sh/workflow-platform/dashboard";
 import "@jive-sh/workflow-platform/dashboard/dashboard.css";
 import type { LimitChange, MachineRefinement, MachineView } from "@jive-sh/skill-sync";
-import { useEffect, useState } from "react";
+import { Diagram } from "./activity";
+import type { WorkflowGraph } from "../workflow-graphs";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 /** What the page gives this tab. */
 export interface RefinementSource {
   /** `machineIds` is the snapshot's (`Snapshot.machineIds`): every name this tab shows for a computer comes from it, never from a key. */
-  readonly current: () => { readonly refinements: ReadonlyArray<MachineRefinement>; readonly machines: ReadonlyArray<MachineView>; readonly machineIds: Readonly<Record<string, string | null>> };
+  readonly current: () => { readonly active: boolean; readonly refinements: ReadonlyArray<MachineRefinement>; readonly machines: ReadonlyArray<MachineView>; readonly machineIds: Readonly<Record<string, string | null>> };
   /** Calls `listener` after each report or snapshot; returns how to stop. */
   readonly subscribe: (listener: () => void) => () => void;
   /** Sends a limit to a computer's daemon through the hub; fails when the page or the computer is not connected. */
@@ -45,6 +47,46 @@ const stamp = (at: number): string => {
   const ago = seconds < 60 ? "just now" : seconds < 3600 ? `${Math.round(seconds / 60)} min ago` : seconds < 86400 ? `${Math.round(seconds / 3600)} h ago` : `${Math.round(seconds / 86400)} d ago`;
   return `${day}${clock} · ${ago}`;
 };
+
+type StepProps = Parameters<NonNullable<WorkflowsDashboardProps["renderSteps"]>>;
+
+/** Keep the SQLite dashboard's per-step records and controls below the shared activity view.
+ * Only a diagram visible in the open tab needs a new snapshot from its computer. */
+export function RefinementSteps({ graph, box, machine }: { graph: StepProps[0]; box: StepProps[1]; machine?: string }) {
+  const host = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      setVisible(true);
+      observer.disconnect();
+    });
+    observer.observe(host.current!);
+    return () => observer.disconnect();
+  }, []);
+  const legacy = useMemo((): WorkflowGraph => ({
+    name: graph.workflow, description: "",
+    steps: graph.steps.map(({ name, description, workflow, runs }) =>
+      ({ name, description, workflow, kind: runs === "agentic" ? "agentic" : "code" })),
+    edges: graph.edges.map(({ from, to, when }) => ({ from, to, when })),
+  }), [graph]);
+  return <div ref={host}>
+    {visible && <Diagram key={JSON.stringify([machine, graph.workflow])} graph={legacy} machine={machine} showLegend />}
+    <details>
+      <summary>Step records</summary>
+      {graph.steps.map(({ name }) => {
+        const detail = box(name);
+        return <section key={name}>
+          <h4>{detail.href ? <a href={detail.href}>{detail.title}</a> : name}</h4>
+          {detail.body}
+        </section>;
+      })}
+      <ul>{graph.edges.map((edge, index) => <li key={index}>{edge.from} → {edge.to} · {edge.when} ({edge.runs} runs)</li>)}</ul>
+    </details>
+    {graph.undeclared.length > 0 && <p className="wp-line wp-bad">Taken but not declared: {graph.undeclared.map(edge =>
+      edge.from + " → " + edge.to + " (" + edge.runs + ")").join("; ")}</p>}
+  </div>;
+}
 
 /** The name of a computer with no ID: a computer is shown by its ID, never its key. */
 const NO_ID = "No ID";
@@ -81,6 +123,7 @@ function Computer({ report, machine, id, source }: { readonly report: MachineRef
         // A computer with no ID has no figures to ask for: the service finds a computer's figures by its ID.
         figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machine: id ?? "", workflow })}`}
         header={heading}
+        renderSteps={(graph, box) => <RefinementSteps graph={graph} box={box} machine={online && id ? id : undefined} />}
         sourceHref={(link) => `${SOURCE_ROOT}${link.path}#L${link.line}`}
         setLimit={online ? (change) => source.setLimit(report.machineKey, change) : undefined}
       />
@@ -97,6 +140,7 @@ function RefinementTab({ source }: { readonly source: RefinementSource }) {
     const tick = setInterval(() => setState(source.current()), 30_000);
     return () => { stop(); clearInterval(tick); };
   }, [source]);
+  if (!state.active) return null;
   const byMachine = new Map(state.machines.map((machine) => [machine.key, machine]));
   if (state.refinements.length === 0) {
     return <p className="empty">No computer has reported its skill refinement workflow yet.</p>;

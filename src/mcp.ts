@@ -2,12 +2,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import { SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 import { z } from "zod";
 import { formatWorkflowId, isWorkflowSlug, parseWorkflowId, slugOf } from "@jive-sh/skill-sync";
 import { Query } from "effect-qb";
 import { batch, deviceTokens, firstRow, machines, mcpClients, mcpClientWorkflows, rows, storageRows, workflowCatalogs, workflowDiagrams } from "./database";
-import { workflowGraphs } from "./workflow-graphs";
+import { decodeActivity } from "./workflow-activity";
+import { workflowGraphs, type WorkflowGraph } from "./workflow-graphs";
 import type { Env } from "./env";
 import type { Attachment } from "./hub";
 import { hasSession, randomToken } from "./session";
@@ -47,7 +48,7 @@ const asToolResult = (result: Result) => ({
 /** One instance per Hub. A catalogue survives hibernation, but is usable only for its own open socket.
  * A pending HTTP request pins the object until the reply, disconnect, or deadline. Never replay a write here. */
 export class WorkflowHub {
-  private readonly pending = new Map<string, { connection: string; finish(result: Result): void }>();
+  private readonly pending = new Map<string, { connection: string; activity?: string; finish(result: Result): void }>();
 
   constructor(private readonly ctx: DurableObjectState, private readonly env: Env, private readonly timeout = 25000) {
     storageRows(ctx.storage.sql, Query.createTable(workflowCatalogs, { ifNotExists: true }));
@@ -62,17 +63,26 @@ export class WorkflowHub {
       const diagrams = workflowGraphs.safeParse(parsed.success && "graphs" in message ? message.graphs : undefined);
       // Even an older or invalid report replaces the last one. Never show obsolete steps after a reload.
       storageRows(this.ctx.storage.sql, Query.upsert(workflowDiagrams,
-        { connection: device.connection, graphs: JSON.stringify(diagrams.success ? diagrams.data : null) },
+        { connection: device.connection, graphs: JSON.stringify(!diagrams.success ? null
+          : "workflowActivity" in message && message.workflowActivity === true
+            ? { graphs: diagrams.data, workflowActivity: true } : diagrams.data) },
         ["connection"], { graphs: Query.excluded(workflowDiagrams.graphs) }));
       const valid = new Set(entries.map(e => e.workflow)).size === entries.length && entries.every(e => e.workflow === slugOf(e.name));
       storageRows(this.ctx.storage.sql, Query.upsert(workflowCatalogs, { connection: device.connection, entries: valid ? JSON.stringify(entries) : "[]" },
         ["connection"], { entries: Query.excluded(workflowCatalogs.entries) }));
       return true;
     }
-    if (message.type !== "workflowResult" || !("id" in message) || typeof message.id !== "string") return false;
+    const activity = message.type === "workflowActivity" || message.type === "workflowActivityUnavailable";
+    if ((!activity && message.type !== "workflowResult") || !("id" in message) || typeof message.id !== "string") return false;
     const waiting = this.pending.get(message.id);
-    if (waiting?.connection !== device.connection) return true;
+    if (waiting?.connection !== device.connection || activity !== (waiting.activity !== undefined)) return true;
     if (bytes.encode(JSON.stringify(message)).length > maxSize) { waiting.finish(failed(interrupted)); return true; }
+    if (activity) {
+      const reply = message.type === "workflowActivity" && "workflow" in message && "runtime" in message
+        ? decodeActivity({ workflow: message.workflow, runtime: message.runtime }) : Option.none();
+      waiting.finish(Option.isSome(reply) && reply.value.workflow.id === waiting.activity ? success(reply.value) : failed(unavailable));
+      return true;
+    }
     if ("ok" in message && message.ok === true && "value" in message) waiting.finish(success(message.value));
     else waiting.finish(failed("error" in message && typeof message.error === "string" ? message.error : interrupted));
     return true;
@@ -128,6 +138,21 @@ export class WorkflowHub {
     });
   }
 
+  private async diagramSource(machine: string) {
+    const tokens = await rows(this.env.DB, Query.select({ key: machines.key, hash: deviceTokens.token_hash }).pipe(
+      Query.from(machines), Query.innerJoin(deviceTokens, Query.eq(machines.key, deviceTokens.machine_key)),
+      Query.where(Query.and(Query.eq(machines.id, machine), Query.eq(machines.needs_id, 0)))));
+    const current = this.connected().find(({ device }) =>
+      tokens.some(t => t.key === device.machineKey && t.hash === device.deviceHash));
+    if (!current) return;
+    const row = storageRows(this.ctx.storage.sql, Query.select({ graphs: workflowDiagrams.graphs }).pipe(
+      Query.from(workflowDiagrams), Query.where(Query.eq(workflowDiagrams.connection, current.device.connection))))[0];
+    // Connections can survive a deployment with a plain array from the previous hub.
+    const stored: WorkflowGraph[] | null | { graphs: WorkflowGraph[]; workflowActivity: true } = row ? JSON.parse(row.graphs) : null;
+    const catalog = stored === null || Array.isArray(stored) ? { graphs: stored } : stored;
+    return { ...current, catalog, revision: row?.graphs };
+  }
+
   async dashboard(request: Request) {
     if (request.method !== "GET" && request.headers.get("origin") !== new URL(request.url).origin) return envelope({ error: "Invalid origin" }, 403);
     if (!(await hasSession(request, this.env))) return envelope({ error: "Sign in again" }, 401);
@@ -137,16 +162,22 @@ export class WorkflowHub {
       if (request.method !== "GET") return envelope({ error: "Expected GET" }, 405);
       const machine = url.searchParams.get("machine");
       if (!machine) return envelope({ error: "Choose a computer" }, 400);
-      // Check the current ID and device sign-in, including after a rename, logout or reconnection.
-      const tokens = await rows(db, Query.select({ key: machines.key, hash: deviceTokens.token_hash }).pipe(
-        Query.from(machines), Query.innerJoin(deviceTokens, Query.eq(machines.key, deviceTokens.machine_key)),
-        Query.where(Query.and(Query.eq(machines.id, machine), Query.eq(machines.needs_id, 0)))));
-      const current = this.connected().find(({ device }) =>
-        tokens.some(t => t.key === device.machineKey && t.hash === device.deviceHash));
-      if (!current) return envelope({ graphs: null });
-      const row = storageRows(this.ctx.storage.sql, Query.select({ graphs: workflowDiagrams.graphs }).pipe(
-        Query.from(workflowDiagrams), Query.where(Query.eq(workflowDiagrams.connection, current.device.connection))))[0];
-      return envelope({ graphs: row ? JSON.parse(row.graphs) : null });
+      const current = await this.diagramSource(machine);
+      const name = url.searchParams.get("workflow");
+      if (name === null) return envelope(current?.catalog ?? { graphs: null });
+      if (!current || !("workflowActivity" in current.catalog) || !current.catalog.graphs.some(graph => graph.name === name)) {
+        return envelope(null, 404);
+      }
+      const id = crypto.randomUUID();
+      const message = JSON.stringify({ type: "workflowActivityRequest", id, workflow: name });
+      const result = await this.exchange(current, id, message, name);
+      if (!result.ok) return envelope(null, 503);
+      // A logout, rename, reconnect or catalogue replacement can race the daemon's reply.
+      const source = await this.diagramSource(machine);
+      if (source?.device.connection !== current.device.connection || source.revision !== current.revision || !(await hasSession(request, this.env))) {
+        return envelope(null, 403);
+      }
+      return envelope(result.value);
     }
     if (request.method === "GET") {
       const [clients, bound] = await Promise.all([
@@ -190,6 +221,21 @@ export class WorkflowHub {
     return envelope({ id: clientId, token }, 201);
   }
 
+  private async exchange(target: { device: Device; socket: WebSocket }, request: string, message: string, activity?: string): Promise<Result> {
+    if (bytes.encode(message).length > maxSize) return failed("Workflow request too large.");
+    if (this.pending.size >= 128) return failed("Busy. Please retry later.");
+    return new Promise<Result>(resolve => {
+      const finish = (reply: Result) => {
+        clearTimeout(timer);
+        this.pending.delete(request);
+        resolve(reply);
+      };
+      const timer = setTimeout(() => finish(failed(interrupted)), this.timeout);
+      this.pending.set(request, { connection: target.device.connection, activity, finish });
+      try { target.socket.send(message); } catch { finish(failed(interrupted)); }
+    });
+  }
+
   private async call(grant: Grant, operation: Operation, input: { workflow: string } & Record<string, unknown>): Promise<Result> {
     const { workflow, ...args } = input;
     const target = (await this.routes(grant)).find(r => r.view.id === workflow);
@@ -198,19 +244,8 @@ export class WorkflowHub {
     const request = crypto.randomUUID();
     // The daemon was chosen by its key; it is sent the slug alone.
     const message = JSON.stringify({ type: "workflowRequest", id: request, workflow: target.entry.workflow, operation, args, clientId: grant.id, ...(direct && { direct }) });
-    if (bytes.encode(message).length > maxSize) return failed("Workflow request too large.");
-    if (this.pending.size >= 128) return failed("Busy. Please retry later.");
     const connection = target.device.connection;
-    const result = await new Promise<Result>(resolve => {
-      const finish = (reply: Result) => {
-        clearTimeout(timer);
-        this.pending.delete(request);
-        resolve(reply);
-      };
-      const timer = setTimeout(() => finish(failed(interrupted)), this.timeout);
-      this.pending.set(request, { connection, finish });
-      try { target.socket.send(message); } catch { finish(failed(interrupted)); }
-    });
+    const result = await this.exchange(target, request, message);
     // Never release a pending response to a revoked client or from a retired device.
     if (!(await this.routes(grant)).some(r => r.device.connection === connection && r.entry.workflow === target.entry.workflow)) {
       return failed(interrupted);

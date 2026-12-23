@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { activity } from "./activity-fixture";
 import { WorkflowHub } from "../src/mcp";
 import { renameMachine } from "../src/machines";
 import { sha256Hex } from "../src/util";
@@ -268,4 +269,70 @@ test("diagrams belong only to the signed-in dashboard and the computer's current
   expect(await (await get()).json()).toEqual({ graphs });
   hub.disconnected(replacement.owner);
   expect(await (await get()).json()).toEqual({ graphs: null });
+});
+
+const report = {
+  type: "workflowCatalog", workflows: [], workflowActivity: true,
+  graphs: [{ name: "Watch", description: "", steps: [{ name: "Find", kind: "code", description: "", workflow: null }], edges: [] }],
+};
+const inspect = (hub: WorkflowHub, name = "Watch") => hub.dashboard(new Request(
+  host + "/dashboard/workflows?machine=" + machine + "&workflow=" + encodeURIComponent(name),
+  { headers: { cookie: "skill_sync_session=opaque" } },
+));
+
+test("only the advertised diagram on the chosen connection can supply activity, never MCP or a different daemon", async () => {
+  const { a, b, hub, db } = await setup();
+  hub.receive(a.owner, { ...report, workflowActivity: undefined });
+  expect((await inspect(hub)).status).toBe(404);
+  hub.receive(a.owner, report);
+  expect((await inspect(hub, "Hidden")).status).toBe(404);
+  expect(a.sent).toHaveLength(0);
+  const pending = inspect(hub);
+  await a.waitForMessages(1);
+  const { id } = a.sent[0];
+  expect(a.sent[0]).toEqual({ type: "workflowActivityRequest", id, workflow: "Watch" });
+  expect(b.sent).toHaveLength(0);
+  hub.receive(a.owner, { type: "workflowResult", id, ok: true, value: "private" });
+  hub.receive(b.owner, { type: "workflowActivityUnavailable", id });
+  hub.receive(a.owner, { type: "workflowActivity", id, ...activity });
+  const response = await pending;
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.json()).toEqual(activity);
+  expect(db.serialize().includes(Buffer.from("Task 37"))).toBeFalse();
+});
+
+test("rejects unadvertised data, oversized UTF-8 responses, wrong workflows and unavailable activity", async () => {
+  const { a, hub } = await setup();
+  hub.receive(a.owner, report);
+  for (const payload of [
+    { ...activity, workflow: { ...activity.workflow, id: "Inbox" } },
+    { ...activity, workflow: { ...activity.workflow, steps: [{ ...activity.workflow.steps[0], credential: "private" }] } },
+    { ...activity, runtime: { ...activity.runtime, workflow: { ...activity.runtime.workflow, running: [
+      { id: "1", title: "Task 1", since: 1, details: "private" },
+    ] } } },
+    { ...activity, workflow: { ...activity.workflow, steps: [{ ...activity.workflow.steps[0], description: "🦊".repeat(16384) }] } },
+    { type: "workflowActivityUnavailable" },
+  ]) {
+    const pending = inspect(hub);
+    await a.waitForMessages(a.sent.length + 1);
+    hub.receive(a.owner, { type: "workflowActivity", id: a.sent.at(-1).id, ...payload });
+    const response = await pending;
+    expect(response.status).toBe(503);
+    expect(await response.json()).toBeNull();
+  }
+});
+
+test.each(["device", "session", "catalogue", "disconnected"])("activity cannot outlive its %s", async change => {
+  const { a, hub, db } = await setup();
+  hub.receive(a.owner, report);
+  const pending = inspect(hub);
+  await a.waitForMessages(1);
+  if (change === "device") db.query("DELETE FROM device_tokens").run();
+  if (change === "session") db.query("DELETE FROM sessions").run();
+  if (change === "catalogue") hub.receive(a.owner, { ...report, graphs: [] });
+  if (change === "disconnected") hub.disconnected(a.owner);
+  hub.receive(a.owner, { type: "workflowActivity", id: a.sent[0].id, ...activity });
+  const response = await pending;
+  expect(response.ok).toBeFalse();
+  expect(await response.json()).toBeNull();
 });

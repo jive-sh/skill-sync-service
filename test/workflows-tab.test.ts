@@ -1,6 +1,6 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import type { drawWorkflow } from "workflow-renderer/dashboard/view.ts";
+import { activity } from "./activity-fixture";
 import type { WorkflowGraph } from "../src/workflow-graphs";
 
 const computer = "Desk & café";
@@ -17,10 +17,7 @@ const child: WorkflowGraph = {
 };
 
 type Request = { url: URL; signal: AbortSignal; reply: (response: Response) => void };
-type Drawing = Parameters<typeof drawWorkflow>[0] & { destroy: ReturnType<typeof mock> };
 const requests: Request[] = [];
-const drawings: Drawing[] = [];
-let delayDrawing: Promise<void> | undefined;
 const snapshot = { active: false, machines: [{ id: computer, online: true }, { id: "Laptop", online: true }] };
 const refresh = (detail?: string) => window.dispatchEvent(new CustomEvent("skill-sync-workflows", { detail }));
 const tab = () => document.getElementById("workflows")!;
@@ -31,7 +28,7 @@ const choose = (control: number, value: string) => {
 };
 
 async function until(check: () => boolean) {
-  const deadline = Date.now() + 4000;
+  const deadline = Date.now() + 8000;
   while (!check() && Date.now() < deadline) await Bun.sleep(5);
   expect(check()).toBe(true);
 }
@@ -43,28 +40,18 @@ beforeAll(async () => {
   Object.assign(globalThis, {
     fetch: (url: URL, init: RequestInit) => new Promise<Response>(reply => requests.push({ url, signal: init.signal!, reply })),
   });
-  // happy-dom has no SVG layout. Exercise the real graph adapter, mocking only the viewer's DOM and callbacks.
-  mock.module("workflow-renderer/dashboard/view.ts", () => ({
-    drawWorkflow: async (input: Parameters<typeof drawWorkflow>[0]) => {
-      const destroy = mock(() => {});
-      const ids = ["step_0", "flow_0", "flow_1"];
-      input.canvas.className = "jive-canvas";
-      input.canvas.style.width = "900px";
-      input.canvas.innerHTML = '<svg>' + ids.map(id => '<g class="djs-element" data-element-id="' + id + '"></g>').join("") + '</svg>';
-      input.canvas.querySelector("g")!.addEventListener("click", () => input.enterStep({ step: "step_0", name: "Find" }));
-      drawings.push({ ...input, destroy });
-      await delayDrawing;
-      return { destroy, elements: () => ids.map(id => ({ id })), importWarnings: [] };
-    },
-  }));
-  await import("../src/client/workflows-tab.tsx");
+  // happy-dom has no layout. Supply dimensions, leaving the renderer, ELK and task dialog intact.
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 390 });
+  Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 160 });
+  Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 56 });
+  Object.assign(globalThis, { matchMedia: window.matchMedia.bind(window) });
+  await import("../src/client/workflows.tsx");
 });
 
 beforeEach(async () => {
   snapshot.active = true;
   snapshot.machines = [{ id: computer, online: true }];
   requests.length = 0;
-  drawings.length = 0;
   refresh();
   await until(() => requests.length > 0);
 });
@@ -76,54 +63,46 @@ afterEach(async () => {
   await until(() => !tab().firstChild);
 });
 afterAll(async () => {
-  const { workflowsRoot } = await import("../src/client/workflows-tab.tsx");
+  const { workflowsRoot } = await import("../src/client/workflows.tsx");
   workflowsRoot?.unmount();
   // React schedules work on the next event loop turn, even when the tab already rendered nothing.
   await new Promise<void>(resolve => setImmediate(resolve));
   await GlobalRegistrator.unregister();
 });
 
-test("the chosen computer supplies the diagram, child links, keyboard targets and escaped inspector text", async () => {
+const roots = () => [...tab().querySelectorAll("div")].flatMap(element => element.shadowRoot ? [element.shadowRoot] : []);
+const key = () => roots()[0]?.querySelector<HTMLButtonElement>(".key-toggle");
+const diagram = () => roots()[1]?.querySelector<HTMLElement>(".editor");
+const find = () => diagram()?.querySelector<HTMLButtonElement>('.copy[aria-label="Find"]');
+
+test("the chosen computer supplies the diagram, child links, connection labels and safe text for old daemons", async () => {
   expect(requests[0]!.url.pathname).toBe("/dashboard/workflows");
   expect(requests[0]!.url.searchParams.get("machine")).toBe(computer);
   requests[0]!.reply(Response.json({ graphs: [child, parent] }));
-  await until(() => !!tab().querySelector('[role="button"][aria-label="Find"]'));
-  expect(tab().querySelector(".workflow-legend summary")?.textContent).toBe("Diagram legend");
+  await until(() => !!find());
   expect(tab().querySelector(".workflow-connections summary")?.textContent).toBe("2 connections");
   expect(tab().textContent).toContain("Watch › Inbox");
-  const button = tab().querySelector<HTMLButtonElement>(".workflow-bar button")!;
-  await until(() => !button.disabled);
-  button.click();
-  await until(() => button.textContent === "Fit width");
-  tab().querySelector('[aria-label="Find"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
-  await until(() => drawings.length === 2 && !!tab().querySelector('[role="button"]'));
-  expect(drawings[0]!.destroy).toHaveBeenCalledTimes(1);
-  expect(tab().querySelector(".workflow-bar strong")!.textContent).toBe("Inbox");
+  expect(diagram()?.textContent?.match(/Task counts and metrics unavailable/g)).toHaveLength(1);
+  expect(tab().querySelector(".workflow-bar")).toBeNull();
+  expect(tab().querySelector(".workflow-bar button")).toBeNull();
+  find()!.click();
+  await until(() => !!diagram()?.textContent?.includes(unsafe));
+  expect(diagram()?.querySelector("img")).toBeNull();
   expect(tab().querySelector("img")).toBeNull();
-  const { source } = drawings[1]!;
-  for (const html of [
-    await source.step({ step: "step_0", name: unsafe }),
-    await source.line({ flowId: "flow_0", from: "", into: "" }),
-    await source.line({ flowId: "helper", from: unsafe, into: unsafe }),
-  ]) {
-    const panel = document.createElement("aside");
-    panel.innerHTML = html;
-    expect(panel.querySelector("img")).toBeNull();
-    expect(panel.textContent).toContain(unsafe);
-  }
+  expect(tab().querySelector(".workflow-connections")?.textContent).toContain(unsafe);
+  expect(requests).toHaveLength(1);
   refresh(computer);
   await until(() => requests.length === 2);
   requests[1]!.reply(Response.json({ graphs: [parent] }));
-  await until(() => tab().querySelector(".workflow-bar strong")?.textContent === "Watch");
+  await until(() => !!find());
 });
 
-test("the legend stays open while loading, with an old daemon, no workflows, an error or no online computer", async () => {
-  const legend = tab().querySelector<HTMLDetailsElement>(".workflow-legend")!;
-  expect(legend.querySelector("summary")?.textContent).toBe("Diagram legend");
-  legend.open = true;
+test("the key stays open while loading, with an old daemon, no workflows, an error or no online computer", async () => {
+  const legend = key()!;
+  legend.click();
   const expectOpenLegend = () => {
-    expect(tab().querySelector(".workflow-legend")).toBe(legend);
-    expect(legend.open).toBe(true);
+    expect(key()).toBe(legend);
+    expect(legend.getAttribute("aria-expanded")).toBe("true");
     expect(tab().querySelectorAll(".workflow-filters select")).toHaveLength(2);
   };
   requests[0]!.reply(Response.json({ graphs: null }));
@@ -151,46 +130,143 @@ test("the legend stays open while loading, with an old daemon, no workflows, an 
   expectOpenLegend();
 });
 
-test("a touch screen keeps the open legend and uses the renderer's own zoom controls", async () => {
-  const original = window.matchMedia.bind(window);
-  const media = spyOn(window, "matchMedia").mockImplementation(query => {
-    const result = original(query);
-    if (query === "(pointer: coarse)") Object.defineProperty(result, "matches", { value: true });
-    return result;
-  });
+test("the tab loads only the chosen workflow and refreshes on demand, with an unmeasured fallback", async () => {
+  requests[0]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  await until(() => requests.length === 2);
+  expect(requests[1]!.url.searchParams.get("machine")).toBe(computer);
+  expect(requests[1]!.url.searchParams.get("workflow")).toBe("Watch");
+  requests[1]!.reply(Response.json(activity));
+  await until(() => !!diagram()?.textContent?.includes("Watch for comments"));
+  expect(roots()).toHaveLength(2);
+  expect(diagram()?.querySelectorAll(".key-toggle:not([hidden])")).toHaveLength(0);
+  await until(() => !!diagram()?.querySelector('[data-operation="action"]'));
+  expect(diagram()?.textContent).toContain("reopen");
+  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("p90: 5s");
+  diagram()?.querySelector<HTMLButtonElement>('[data-stat="p99"]')!.click();
+  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("p99: 5.5s");
+  diagram()?.querySelector<HTMLButtonElement>('[data-hours="168"]')!.click();
+  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("7d");
+  diagram()?.querySelector<HTMLButtonElement>('[data-metric="usage"]')!.click();
+  const summary = diagram()?.querySelector(".workflow-summary")?.textContent;
+  expect(summary).toContain("Anthropic · Claude");
+  expect(summary).toContain("Max · 5 h");
+  expect(summary).toContain("p99: $0.20");
+  expect(summary).toContain("p99: 2%");
+  expect(requests).toHaveLength(2);
+  expect(diagram()?.textContent).not.toContain("Task 37");
+  await until(() => !!diagram()?.querySelector(".flow:not(.measuring) .queued:not(:disabled)"));
+  const openTasks = () => {
+    diagram()?.querySelector<HTMLButtonElement>(".queued:not(:disabled)")!.click();
+    const dialog = diagram()!.querySelector<HTMLDialogElement>("dialog[open]")!;
+    expect(dialog.textContent).toContain("Task 37");
+    return dialog;
+  };
+  const dialog = openTasks();
+  dialog.querySelector<HTMLButtonElement>('[aria-label="Close task list"]')!.click();
+  expect(dialog.textContent).toBe("");
+  openTasks().dispatchEvent(new Event("cancel", { cancelable: true }));
+  expect(dialog.textContent).toBe("");
+  openTasks();
+  tab().querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
+  await until(() => requests.length === 3);
+  requests[2]!.reply(Response.json(null, { status: 503 }));
+  await until(() => !!tab().textContent?.includes("Could not load activity from " + computer));
+  expect(diagram()?.textContent?.match(/Task counts and metrics unavailable/g)).toHaveLength(1);
+  await until(() => !diagram()?.querySelector(".measuring"));
+  expect(diagram()?.querySelector(".canvas")?.getAttribute("aria-label")).toBe("Watch");
+  expect(diagram()?.querySelector(".canvas")?.textContent).not.toContain("reopen");
+  expect(diagram()?.querySelector("dialog[open]")).toBeNull();
+  expect(dialog.textContent).toBe("");
+  expect(diagram()?.textContent).not.toContain("Task 37");
+});
+
+test("Skill refinement shows the shared activity diagram with the SQLite dashboard's step records and links", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const { createElement } = await import("react");
+  const { RefinementSteps } = await import("../src/client/refinement.tsx");
+  const original = globalThis.IntersectionObserver;
+  let show: (() => void) | undefined;
+  Object.assign(globalThis, { IntersectionObserver: class {
+    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+      show = () => callback([{ isIntersecting: true }]);
+    }
+    observe() {}
+    disconnect() {}
+  } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
   try {
-    const legend = tab().querySelector<HTMLDetailsElement>(".workflow-legend")!;
-    legend.open = true;
-    requests[0]!.reply(Response.json({ graphs: [child] }));
-    await until(() => drawings.length === 1);
-    expect(drawings[0]!.touch).toBe(true);
-    expect(tab().querySelector(".workflow-bar button")).toBeNull();
-    expect(tab().querySelector(".workflow-legend")).toBe(legend);
-    expect(legend.open).toBe(true);
+    root.render(createElement(RefinementSteps, {
+      machine: computer,
+      graph: {
+        workflow: "Watch", declared: true,
+        steps: [{ name: "Find", workflow: null, runs: "agentic", description: "Find comments" }],
+        edges: parent.edges.map(edge => ({ ...edge, runs: 3 })),
+        undeclared: [{ from: "Find", to: "Review", runs: 1 }],
+      },
+      box: () => ({ title: "Find", href: "#refinement", body: "3 calls" }),
+    }));
+    await until(() => !!show);
+    expect(requests).toHaveLength(1);
+    expect(host.textContent).toContain("3 calls");
+    expect(host.textContent).toContain("Find → Review (1)");
+    expect(host.querySelector("a")?.getAttribute("href")).toBe("#refinement");
+    show!();
+    await until(() => requests.length === 2);
+    expect(requests[1]!.url.searchParams.get("machine")).toBe(computer);
+    expect(requests[1]!.url.searchParams.get("workflow")).toBe("Watch");
+    requests[1]!.reply(Response.json(activity));
+    const editor = () => [...host.querySelectorAll("div")].find(element => element.shadowRoot)?.shadowRoot;
+    await until(() => !!editor()?.querySelector(".workflow-summary")?.textContent?.includes("p90: 5s"));
+    expect(editor()?.querySelector(".key-toggle:not([hidden])")).not.toBeNull();
+    host.querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
+    await until(() => requests.length === 3);
+    requests[2]!.reply(Response.json(null, { status: 404 }));
+    await until(() => !host.querySelector(".workflow-bar"));
+    expect(editor()?.querySelector(".workflow-summary")?.textContent).toBe("Task counts and metrics unavailable");
   } finally {
-    media.mockRestore();
+    root.unmount();
+    host.remove();
+    globalThis.IntersectionObserver = original;
   }
 });
 
-test("switching machines cancels the previous request and closing the tab disposes an unfinished drawing", async () => {
+test("switching machines and closing the tab cancel in-flight requests and discard late activity", async () => {
   snapshot.machines = [...snapshot.machines, { id: "Laptop", online: true }];
   refresh();
   await until(() => requests.length === 2);
   refresh("Laptop");
+  requests[1]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  await until(() => requests.length === 3);
   choose(0, "Laptop");
-  await until(() => requests.length === 3 && requests[1]!.signal.aborted);
-  expect(requests[2]!.url.searchParams.get("machine")).toBe("Laptop");
-  const drawing = Promise.withResolvers<void>();
-  delayDrawing = drawing.promise;
-  requests[2]!.reply(Response.json({ graphs: [child] }));
-  await until(() => drawings.length === 1);
-  requests[1]!.reply(Response.json({ graphs: [parent] }));
+  await until(() => requests.length === 4 && requests[2]!.signal.aborted);
+  expect(requests[3]!.url.searchParams.get("machine")).toBe("Laptop");
+  requests[3]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  await until(() => requests.length === 5);
+  requests[2]!.reply(Response.json(activity));
+  expect(diagram()?.textContent).not.toContain("Watch for comments");
   snapshot.active = false;
   refresh();
-  await until(() => !tab().firstChild);
-  drawing.resolve();
-  delayDrawing = undefined;
-  await until(() => drawings[0]!.destroy.mock.calls.length === 1);
-  expect(drawings).toHaveLength(1);
+  await until(() => !tab().firstChild && requests[4]!.signal.aborted);
   expect(tab().textContent).toBe("");
+});
+
+test("each computer keeps its own workflow selection even when both offer the same workflows", async () => {
+  snapshot.machines = [...snapshot.machines, { id: "Second", online: true }];
+  refresh();
+  await until(() => requests.length === 2);
+  const graphs = [parent, child];
+  requests[1]!.reply(Response.json({ graphs }));
+  await until(() => !!diagram());
+  choose(1, "Inbox");
+  await until(() => diagram()?.querySelector(".canvas")?.getAttribute("aria-label") === "Inbox");
+  choose(0, "Second");
+  await until(() => requests.length === 3);
+  requests[2]!.reply(Response.json({ graphs }));
+  await until(() => diagram()?.querySelector(".canvas")?.getAttribute("aria-label") === "Watch");
+  choose(0, computer);
+  await until(() => requests.length === 4);
+  requests[3]!.reply(Response.json({ graphs }));
+  await until(() => diagram()?.querySelector(".canvas")?.getAttribute("aria-label") === "Inbox");
 });

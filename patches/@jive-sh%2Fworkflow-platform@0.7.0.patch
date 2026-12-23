@@ -1,0 +1,20 @@
+diff --git a/src/dashboard/workflows-dashboard.tsx b/src/dashboard/workflows-dashboard.tsx
+index e00549933c88cdef7d9d7310ebf621939a53f773..05ccff132e9ac5453e125c796f79d354617d77b1 100644
+--- a/src/dashboard/workflows-dashboard.tsx
++++ b/src/dashboard/workflows-dashboard.tsx
+@@ -68,0 +69 @@ export interface WorkflowsDashboardProps {
++  readonly renderSteps?: (graph: WorkflowFigures['graph'], box: (step: string) => StepBox) => ReactNode;
+@@ -341,0 +343 @@ export interface WorkflowPageProps {
++  readonly renderSteps?: WorkflowsDashboardProps['renderSteps'];
+@@ -378 +380 @@ function StepTimesPart({ step, times, now }: { readonly step: string; readonly t
+-export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit, setSetting, times }: WorkflowPageProps) {
++export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit, setSetting, times, renderSteps }: WorkflowPageProps) {
+@@ -438 +440 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
+-            <WorkflowDag graph={f.graph} box={box(f)} />
++            {renderSteps ? renderSteps(f.graph, box(f)) : <WorkflowDag graph={f.graph} box={box(f)} />}
+@@ -505 +507 @@ function PolledWorkflowPage(props: Omit<WorkflowPageProps, 'figures' | 'times'>
+-export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHref, header, setLimit, setSetting, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
++export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHref, header, setLimit, setSetting, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf, renderSteps }: WorkflowsDashboardProps) {
+@@ -527 +529 @@ export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHr
+-          <PolledWorkflowPage data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} timesUrl={timesUrl} sourceHref={sourceHref} setLimit={setLimit} setSetting={setSetting} />
++          <PolledWorkflowPage renderSteps={renderSteps} data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} timesUrl={timesUrl} sourceHref={sourceHref} setLimit={setLimit} setSetting={setSetting} />
