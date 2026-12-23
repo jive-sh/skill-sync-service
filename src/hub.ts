@@ -159,7 +159,7 @@ export class Hub extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path === "/mcp" || path === "/dashboard/mcp") {
+    if (path === "/mcp" || path === "/dashboard/mcp" || path === "/dashboard/workflows") {
       try { return await (path === "/mcp" ? this.workflows.mcp(request) : this.workflows.dashboard(request)); }
       catch { return Response.json({ error: "Workflow service unavailable" }, { status: 503 }); }
     }
@@ -285,7 +285,14 @@ export class Hub extends DurableObject<Env> {
     const message = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)) as unknown;
 
     if (attachment.kind === "daemon") {
-      if (this.workflows.receive(attachment, message)) return;
+      if (this.workflows.receive(attachment, message)) {
+        if (message && typeof message === "object" && "type" in message && message.type === "workflowCatalog") {
+          for (const dashboard of this.ctx.getWebSockets("dashboard")) {
+            send(dashboard, { type: "workflowCatalogChanged", machineKey: attachment.machineKey });
+          }
+        }
+        return;
+      }
       if (message && typeof message === "object" && "type" in message && message.type === "commentAck" && "id" in message && typeof message.id === "string") {
         await this.comments.acknowledge(attachment, message.id);
         return;

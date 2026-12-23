@@ -106,4 +106,5 @@ function RefinementTab({ source }: { readonly source: RefinementSource }) {
 
 const source = window.skillSyncRefinement;
 const root = document.getElementById("refinement");
-if (source !== undefined && root !== null) createRoot(root).render(<RefinementTab source={source} />);
+export const refinementRoot = source && root ? createRoot(root) : undefined;
+if (source && refinementRoot) refinementRoot.render(<RefinementTab source={source} />);

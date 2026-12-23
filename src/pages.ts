@@ -158,6 +158,7 @@ document.getElementById("go").onclick = async () => {
  * - Accounts: a table of every Claude, Codex and Grok account on the running computers (`renderAccounts`).
  * - Skills & computers: the skills every enabled folder shares, and a tree of computers → skills folders (Claude's,
  *   Codex's and Grok's), each folder one line with its checkbox and counts, opening to its skills and their files.
+ * - Workflows: read-only diagrams from the selected computer, loaded on demand from /workflows.js.
  * - Skill refinement: each computer's skill refinement workflow, drawn by `@jive-sh/workflow-platform`'s dashboard
  *   (`client/refinement-tab.tsx`, bundled to `/refinement.js` and loaded when the tab first opens).
  *
@@ -211,7 +212,7 @@ export const dashboardPage = (version: string): Response => new Response(
  table.usage tr.machine-use td:first-child{padding-left:3rem}
  table.usage tbody{border-bottom:1px solid var(--line)} table.usage tbody:last-child{border-bottom:none}
  .machine-use.online .dot{background:var(--ok)}
- nav.tabs{display:flex;gap:.2rem;border-bottom:1px solid var(--line);margin-bottom:1.2rem}
+ nav.tabs{display:flex;flex-wrap:wrap;gap:.2rem;border-bottom:1px solid var(--line);margin-bottom:1.2rem}
  nav.tabs button{border:none;border-bottom:3px solid transparent;border-radius:0;font-size:.95rem;padding:.45rem .9rem;color:var(--muted)}
  nav.tabs button[aria-selected="true"]{border-bottom-color:currentColor;color:var(--fg);font-weight:600}
  .discord,.slack{margin:.5rem 0 .2rem 1.2rem} .discord input,.slack input{font-size:.82rem;padding:.15rem .4rem;border-radius:.3rem;border:1px solid var(--line);background:var(--bg);color:inherit;min-width:16rem}
@@ -222,11 +223,12 @@ export const dashboardPage = (version: string): Response => new Response(
 <a class="small" href="/mcp-clients">MCP clients</a>
 <form method="post" action="/logout"><button>Sign out</button></form></header>
 <nav class="tabs" role="tablist">
- <button role="tab" data-tab="accounts">Accounts</button><button role="tab" data-tab="computers">Skills &amp; computers</button><button role="tab" data-tab="refinement">Skill refinement</button>
+ <button role="tab" data-tab="accounts">Accounts</button><button role="tab" data-tab="computers">Skills &amp; computers</button><button role="tab" data-tab="refinement">Skill refinement</button><button role="tab" data-tab="workflows">Workflows</button>
 </nav>
 <section id="tab-accounts" role="tabpanel"><div id="accounts"></div></section>
 <section id="tab-computers" role="tabpanel" hidden><h2>Synced skills</h2><div id="skills"></div><h2>Computers</h2><div id="machines"></div></section>
 <section id="tab-refinement" role="tabpanel" hidden><div id="refinement"><p class="empty">Loading…</p></div></section>
+<section id="tab-workflows" role="tabpanel" hidden><div id="workflows"><p class="empty">Loading…</p></div></section>
 </main><script type="module">
 /** The version that built this page. A snapshot from another version means a deploy happened: reload. */
 const VERSION = ${JSON.stringify(version)};
@@ -680,7 +682,20 @@ window.skillSyncRefinement = {
   },
 };
 
-const TABS = ["accounts", "computers", "refinement"];
+const TABS = ["accounts", "computers", "refinement", "workflows"];
+// Only named computers can be selected. A missing ID cannot identify a computer in a dashboard URL.
+let workflowMachines = [];
+const workflowsChanged = (id) => window.dispatchEvent(new CustomEvent("skill-sync-workflows", { detail: id }));
+window.skillSyncWorkflows = {
+  current: () => ({ active: !document.getElementById("tab-workflows").hidden, machines: workflowMachines }),
+};
+function updateWorkflowMachines(machines) {
+  const next = machines.filter(m => m.id).map(m => ({ id: m.id, online: m.online }));
+  if (JSON.stringify(next) === JSON.stringify(workflowMachines)) return;
+  workflowMachines = next;
+  workflowsChanged();
+}
+let workflowsLoaded = false;
 let refinementLoaded = false;
 /** Shows the tab the address names, the first one when it names none; the Skill refinement tab's code loads the first time. */
 function showTab() {
@@ -688,6 +703,16 @@ function showTab() {
   for (const name of TABS) {
     document.getElementById("tab-" + name).hidden = name !== tab;
     document.querySelector("[data-tab='" + name + "']").setAttribute("aria-selected", String(name === tab));
+  }
+  workflowsChanged();
+  if (tab === "workflows" && !workflowsLoaded) {
+    workflowsLoaded = true;
+    const version = "?v=" + encodeURIComponent(VERSION);
+    document.head.append(el("link", { rel: "stylesheet", href: "/workflows.css" + version }));
+    import("/workflows.js" + version).catch(() => {
+      workflowsLoaded = false;
+      document.getElementById("workflows").replaceChildren(el("p", { class: "warn" }, "Workflows could not load. Reopen this tab to try again."));
+    });
   }
   if (tab === "refinement" && !refinementLoaded) {
     refinementLoaded = true;
@@ -706,6 +731,11 @@ function connect() {
   socket.onopen = () => { retry = 1000; const live = document.getElementById("live"); live.textContent = "● live"; live.classList.add("on"); };
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
+    if (message.type === "workflowCatalogChanged") {
+      const id = snapshot?.machineIds[message.machineKey];
+      if (id) workflowsChanged(id);
+      return;
+    }
     if (message.type === "refinement") { refinements.set(message.machineKey, message); refinementChanged(); return; }
     if (message.type === "slackTokensNotDelivered") { slackNotes.set(message.machineKey, { tone: "warn", text: message.reason }); render(); return; }
     if (message.type === "discordBotTokenNotDelivered") { tokenNotes.set(message.machineKey, { tone: "warn", text: message.reason }); render(); return; }
@@ -725,9 +755,10 @@ function connect() {
       const before = previous?.discordBot;
       if (tokenNotes.get(machine.key)?.tone === "muted" && JSON.stringify(before) !== JSON.stringify(machine.discordBot)) tokenNotes.delete(machine.key);
     }
-    snapshot = message; render(); refinementChanged();
+    snapshot = message; render(); refinementChanged(); updateWorkflowMachines(message.machines);
   };
   socket.onclose = () => {
+    updateWorkflowMachines([]);
     slackDrafts.clear();
     slackNotes.clear();
     slackFocus = null;

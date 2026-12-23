@@ -42,7 +42,7 @@ export default {
     const method = request.method;
 
     try {
-      if (path === "/mcp" || path === "/dashboard/mcp") return hub(env).fetch(request);
+      if (path === "/mcp" || path === "/dashboard/mcp" || path === "/dashboard/workflows") return hub(env).fetch(request);
       if (method === "POST" && /^\/comments\/[\w-]+$/.test(path)) {
         return hub(env).fetch(request);
       }

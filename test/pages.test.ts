@@ -75,7 +75,12 @@ beforeAll(() => {
   new Function(script!.replace("</script></body></html>", ""))();
   FakeSocket.last!.onopen!();
 });
-afterAll(() => GlobalRegistrator.unregister());
+afterAll(async () => {
+  const { refinementRoot } = await import("../src/client/refinement-tab.tsx");
+  refinementRoot?.unmount();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await GlobalRegistrator.unregister();
+});
 
 test("the Skills & computers tab names each computer by its ID, or No ID, and never by its key", async () => {
   deliver(snapshot);
@@ -96,6 +101,24 @@ test("renaming a computer with no ID shows an empty field, not its key", async (
   const input = document.querySelector<HTMLInputElement>("#machines .head input")!;
   expect(input.value).toBe("");
   expect(input.getAttribute("aria-label")).toBe("New ID for No ID");
+  expectNoKey(document.body.innerHTML);
+});
+
+test("Workflows uses the dashboard computer list and only refreshes the graph for changed declarations", () => {
+  const source = (window as any).skillSyncWorkflows;
+  expect(document.querySelectorAll("nav.tabs button")[3]?.textContent).toBe("Workflows");
+  expect(document.getElementById("tab-workflows")?.hidden).toBeTrue();
+  expect(document.querySelector('link[href^="/workflows.css"]')).toBeNull();
+  deliver(snapshot);
+  expect(source.current()).toEqual({ active: false, machines: [{ id: "panda", online: true }] });
+  const changes: unknown[] = [];
+  const changed = (event: Event) => changes.push((event as CustomEvent).detail);
+  window.addEventListener("skill-sync-workflows", changed);
+  deliver(snapshot);
+  deliver({ type: "workflowCatalogChanged", machineKey: NAMED });
+  deliver({ type: "workflowCatalogChanged", machineKey: NO_ID });
+  expect(changes).toEqual(["panda"]);
+  window.removeEventListener("skill-sync-workflows", changed);
   expectNoKey(document.body.innerHTML);
 });
 

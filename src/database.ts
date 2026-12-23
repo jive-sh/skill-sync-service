@@ -151,6 +151,12 @@ export const machineSessions = Table.make("machine_sessions", {
  * declarations (`Query.createTable`), since a Durable Object has no migrations.
  */
 
+/** Kept apart from the MCP catalogue. Diagrams are for the signed-in dashboard alone. */
+export const workflowDiagrams = Table.make("workflow_diagrams", {
+  connection: Column.text().pipe(Column.primaryKey),
+  graphs: Column.text(),
+});
+
 /** Each open daemon connection's workflow catalogue (`WorkflowHub`). */
 export const workflowCatalogs = Table.make("workflow_catalogs", {
   connection: Column.text().pipe(Column.primaryKey),

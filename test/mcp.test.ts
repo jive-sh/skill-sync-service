@@ -26,10 +26,18 @@ async function setup(input: Parameters<typeof migratedDatabase>[0] = {}) {
   function socket(machineKey: string, deviceHash: string) {
     const owner = { kind: "daemon" as const, machineKey, deviceHash, connection: crypto.randomUUID() };
     const sent: any[] = [];
+    let sentNext = Promise.withResolvers<void>();
     const s = {
       owner, readyState: 1, sent,
       deserializeAttachment: () => owner,
-      send: (message: string) => { sent.push(JSON.parse(message)); },
+      async waitForMessages(count: number) {
+        while (sent.length < count) await sentNext.promise;
+      },
+      send: (message: string) => {
+        sent.push(JSON.parse(message));
+        sentNext.resolve();
+        sentNext = Promise.withResolvers<void>();
+      },
     };
     return s;
   }
@@ -112,7 +120,7 @@ test("<machine ID>.<workflow> routes to that machine's daemon by key, which is s
   const { hub, a, b, issue, call } = await setup();
   const { token, id } = await issue("direct", [workflow, other]);
   const pending = call(token, "submit_event", submit);
-  await Bun.sleep(10);
+  await b.waitForMessages(1);
   expect(a.sent).toEqual([]);
   expect(b.sent).toHaveLength(1);
   const sent = b.sent[0];
@@ -126,7 +134,7 @@ test("<machine ID>.<workflow> routes to that machine's daemon by key, which is s
   hub.receive(b.owner, ack);
   expect(JSON.stringify(await pending)).toContain("done");
   const again = call(token, "submit_event", submit);
-  await Bun.sleep(10);
+  await b.waitForMessages(2);
   hub.receive(b.owner, { ...ack, id: b.sent[1].id, ok: false, error: "declined" });
   expect((await again).isError).toBeTrue();
 });
@@ -165,7 +173,7 @@ test("hyphens in machine IDs and workflows cannot collide: each ID names one mac
   const { token } = await issue("read", ["alex-pr.watch", "alex.pr-watch"]);
   const first = call(token, "describe", { workflow: "alex-pr.watch" });
   const second = call(token, "describe", { workflow: "alex.pr-watch" });
-  await Bun.sleep(10);
+  await Promise.all([alexPr.waitForMessages(1), alex.waitForMessages(1)]);
   expect(alexPr.sent.map(m => m.workflow)).toEqual(["watch"]);
   expect(alex.sent.map(m => m.workflow)).toEqual(["pr-watch"]);
   hub.receive(alexPr.owner, { type: "workflowResult", id: alexPr.sent[0].id, ok: true, value: "a" });
@@ -184,7 +192,7 @@ test("renaming a machine keeps every client's workflows, now under the new ID, a
   expect((await call(token, "describe", { workflow })).isError).toBeTrue();
   expect(a.sent).toEqual([]);
   void call(token, "describe", { workflow: "panda.inbox" });
-  await Bun.sleep(10);
+  await a.waitForMessages(1);
   expect(a.sent.map(m => m.workflow)).toEqual(["inbox"]);
 });
 
@@ -194,7 +202,7 @@ test("refuses duplicate connections, lost replies, revoked credentials and catal
   expect((await call(token, "describe", { workflow })).isError).toBeTrue();
   expect(a.sent.length).toBe(1);
   const pending = call(token, "get_task", { workflow, task: "t" });
-  await Bun.sleep(10);
+  await a.waitForMessages(2);
   db.query("DELETE FROM device_tokens WHERE machine_key=?").run(keyOf(machine));
   hub.receive(a.owner, { type: "workflowResult", id: a.sent[1].id, ok: true, value: "should not reach user" });
   expect((await pending).isError).toBeTrue();
@@ -211,17 +219,53 @@ test("a disconnected request cannot complete on a replacement device or a revoke
   const { a, hub, issue, admin, connect, call } = await setup();
   const { id, token } = await issue();
   const pending = call(token, "describe", { workflow });
-  await Bun.sleep(10);
+  await a.waitForMessages(1);
   await admin({ action: "revoke", id });
   hub.receive(a.owner, { type: "workflowResult", id: a.sent[0].id, ok: true, value: "private" });
   expect((await pending).isError).toBeTrue();
   const next = await issue();
   const disconnected = call(next.token, "describe", { workflow });
-  await Bun.sleep(10);
+  await a.waitForMessages(2);
   a.readyState = 3;
   hub.disconnected(a.owner);
   expect((await disconnected).isError).toBeTrue();
   const replacement = connect(machine, "replacement");
   expect((await call(next.token, "describe", { workflow })).isError).toBeTrue();
   expect(replacement.sent).toHaveLength(0);
+});
+
+test("diagrams belong only to the signed-in dashboard and the computer's current connection", async () => {
+  const { hub, a, admin, db, connect } = await setup();
+  const graphs = [{ name: "Read mailbox", description: "Private diagram", steps: [
+    { name: "Read", description: "Read the mailbox", kind: "code", workflow: null },
+  ], edges: [{ from: "run starts", to: "Read", when: "on arrival" }] }];
+  const report = { type: "workflowCatalog", workflows: [{ workflow: "inbox", name: "Inbox", description: "" }], graphs };
+  const get = (id = machine, cookie = "opaque", method = "GET") => hub.dashboard(new Request(host + "/dashboard/workflows?machine=" + id, {
+    method, headers: { cookie: "skill_sync_session=" + cookie, origin: host },
+  }));
+  hub.receive(a.owner, report);
+  expect((await get(machine, "wrong")).status).toBe(401);
+  expect((await get(machine, "opaque", "POST")).status).toBe(405);
+  expect((await get("")).status).toBe(400);
+  expect((await get()).headers.get("cache-control")).toBe("no-store");
+  expect(await (await get()).json()).toEqual({ graphs });
+  expect(await (await get("other")).json()).toEqual({ graphs: null });
+  expect(await (await admin()).text()).not.toContain("Private diagram");
+  hub.receive(a.owner, { ...report, graphs: [{ ...graphs[0], task: "not public" }] });
+  expect(await (await get()).json()).toEqual({ graphs: null });
+  expect(await (await admin()).text()).toContain(workflow);
+  hub.receive(a.owner, report);
+  hub.receive(a.owner, { type: "workflowCatalog", workflows: [] });
+  expect(await (await get()).json()).toEqual({ graphs: null });
+  hub.receive(a.owner, report);
+  db.query("DELETE FROM device_tokens WHERE token_hash=?").run(a.owner.deviceHash);
+  expect(await (await get()).json()).toEqual({ graphs: null });
+  const replacement = connect(machine, "new");
+  hub.receive(replacement.owner, report);
+  expect(await (await get()).json()).toEqual({ graphs: null });
+  a.readyState = 3;
+  hub.disconnected(a.owner);
+  expect(await (await get()).json()).toEqual({ graphs });
+  hub.disconnected(replacement.owner);
+  expect(await (await get()).json()).toEqual({ graphs: null });
 });

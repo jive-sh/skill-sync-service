@@ -1,0 +1,28 @@
+#workflows { min-width: 0; overflow-wrap: anywhere; }
+#workflows .workflow-filters { display: grid; grid-template-columns: 1fr 1.75fr; gap: 14px; }
+#workflows .workflow-filters label { font-size: 13px; font-weight: 600; min-width: 0; }
+#workflows .workflow-filters select, #workflows .workflow-bar button {
+  box-sizing: border-box; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: inherit;
+  font: inherit; cursor: pointer;
+}
+#workflows .workflow-filters select { display: block; width: 100%; padding: 9px 10px; margin-top: 6px; font-size: 14px; font-weight: 450; text-overflow: ellipsis; }
+#workflows .workflow-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-top: 18px; font-size: 16px; }
+#workflows .workflow-bar button { padding: 6px 10px; font-size: 12px; }
+#workflows .workflow-bar button:hover { background: var(--line); }
+#workflows :disabled { cursor: default; }
+#workflows p { margin: 7px 0 0; font-size: 14px; }
+#workflows p.muted { font-size: 12px; }
+#workflows .workflow-frame { overflow: auto; max-height: 820px; position: relative; min-width: 0; }
+#workflows .jive-canvas { margin: auto; zoom: var(--fit-width, 1); }
+#workflows .workflow-enlarged .jive-canvas { zoom: 1.45; }
+#workflows .jive-panel { margin: 6px 0; }
+#workflows .djs-element[role="button"] { cursor: pointer; }
+#workflows .djs-element[role="button"]:focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+#workflows .workflow-connections { border-block: 1px solid var(--line); padding: 10px 0; font-size: 13px; }
+#workflows summary { list-style-position: inside; }
+#workflows .workflow-connections li { margin-bottom: 6px; }
+@media (max-width: 560px) {
+  #workflows .workflow-filters { grid-template-columns: 1fr; gap: 9px; }
+  #workflows .workflow-bar { margin-top: 14px; font-size: 14px; }
+  #workflows .workflow-bar button { padding: 4px 6px; }
+}

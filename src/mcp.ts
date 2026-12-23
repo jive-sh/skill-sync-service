@@ -6,7 +6,8 @@ import { Schema } from "effect";
 import { z } from "zod";
 import { formatWorkflowId, isWorkflowSlug, parseWorkflowId, slugOf } from "@jive-sh/skill-sync";
 import { Query } from "effect-qb";
-import { batch, deviceTokens, firstRow, machines, mcpClients, mcpClientWorkflows, rows, storageRows, workflowCatalogs } from "./database";
+import { batch, deviceTokens, firstRow, machines, mcpClients, mcpClientWorkflows, rows, storageRows, workflowCatalogs, workflowDiagrams } from "./database";
+import { workflowGraphs } from "./workflow-graphs";
 import type { Env } from "./env";
 import type { Attachment } from "./hub";
 import { hasSession, randomToken } from "./session";
@@ -50,6 +51,7 @@ export class WorkflowHub {
 
   constructor(private readonly ctx: DurableObjectState, private readonly env: Env, private readonly timeout = 25000) {
     storageRows(ctx.storage.sql, Query.createTable(workflowCatalogs, { ifNotExists: true }));
+    storageRows(ctx.storage.sql, Query.createTable(workflowDiagrams, { ifNotExists: true }));
   }
 
   receive(device: Device, message: unknown) {
@@ -57,6 +59,11 @@ export class WorkflowHub {
     if (message.type === "workflowCatalog") {
       const parsed = catalog.safeParse("workflows" in message && bytes.encode(JSON.stringify(message)).length <= maxSize ? message.workflows : undefined);
       const entries = parsed.success ? parsed.data : [];
+      const diagrams = workflowGraphs.safeParse(parsed.success && "graphs" in message ? message.graphs : undefined);
+      // Even an older or invalid report replaces the last one. Never show obsolete steps after a reload.
+      storageRows(this.ctx.storage.sql, Query.upsert(workflowDiagrams,
+        { connection: device.connection, graphs: JSON.stringify(diagrams.success ? diagrams.data : null) },
+        ["connection"], { graphs: Query.excluded(workflowDiagrams.graphs) }));
       const valid = new Set(entries.map(e => e.workflow)).size === entries.length && entries.every(e => e.workflow === slugOf(e.name));
       storageRows(this.ctx.storage.sql, Query.upsert(workflowCatalogs, { connection: device.connection, entries: valid ? JSON.stringify(entries) : "[]" },
         ["connection"], { entries: Query.excluded(workflowCatalogs.entries) }));
@@ -72,17 +79,24 @@ export class WorkflowHub {
   }
 
   disconnected(device: Device) {
+    storageRows(this.ctx.storage.sql, Query.delete(workflowDiagrams).pipe(Query.where(Query.eq(workflowDiagrams.connection, device.connection))));
     storageRows(this.ctx.storage.sql, Query.delete(workflowCatalogs).pipe(Query.where(Query.eq(workflowCatalogs.connection, device.connection))));
     for (const item of this.pending.values()) if (item.connection === device.connection) item.finish(failed(interrupted));
   }
 
-  private online() {
+  private connected() {
     const machines = Map.groupBy(this.ctx.getWebSockets("daemon").filter(ws => ws.readyState === 1),
       ws => (ws.deserializeAttachment() as Device).machineKey);
     return [...machines.values()].flatMap(sockets => {
       if (sockets.length !== 1) return [];
       const socket = sockets[0]!;
       const device = socket.deserializeAttachment() as Device;
+      return [{ socket, device }];
+    });
+  }
+
+  private online() {
+    return this.connected().flatMap(({ socket, device }) => {
       const row = storageRows(this.ctx.storage.sql, Query.select({ entries: workflowCatalogs.entries }).pipe(
         Query.from(workflowCatalogs), Query.where(Query.eq(workflowCatalogs.connection, device.connection))))[0];
       const entries: Entry[] = row ? JSON.parse(row.entries) : [];
@@ -118,6 +132,22 @@ export class WorkflowHub {
     if (request.method !== "GET" && request.headers.get("origin") !== new URL(request.url).origin) return envelope({ error: "Invalid origin" }, 403);
     if (!(await hasSession(request, this.env))) return envelope({ error: "Sign in again" }, 401);
     const db = this.env.DB;
+    const url = new URL(request.url);
+    if (url.pathname === "/dashboard/workflows") {
+      if (request.method !== "GET") return envelope({ error: "Expected GET" }, 405);
+      const machine = url.searchParams.get("machine");
+      if (!machine) return envelope({ error: "Choose a computer" }, 400);
+      // Check the current ID and device sign-in, including after a rename, logout or reconnection.
+      const tokens = await rows(db, Query.select({ key: machines.key, hash: deviceTokens.token_hash }).pipe(
+        Query.from(machines), Query.innerJoin(deviceTokens, Query.eq(machines.key, deviceTokens.machine_key)),
+        Query.where(Query.and(Query.eq(machines.id, machine), Query.eq(machines.needs_id, 0)))));
+      const current = this.connected().find(({ device }) =>
+        tokens.some(t => t.key === device.machineKey && t.hash === device.deviceHash));
+      if (!current) return envelope({ graphs: null });
+      const row = storageRows(this.ctx.storage.sql, Query.select({ graphs: workflowDiagrams.graphs }).pipe(
+        Query.from(workflowDiagrams), Query.where(Query.eq(workflowDiagrams.connection, current.device.connection))))[0];
+      return envelope({ graphs: row ? JSON.parse(row.graphs) : null });
+    }
     if (request.method === "GET") {
       const [clients, bound] = await Promise.all([
         rows(db, Query.select({ id: mcpClients.id, name: mcpClients.name, access: mcpClients.access, created_at: mcpClients.created_at }).pipe(
