@@ -1,6 +1,6 @@
 import { Effect, Equal, Exit, Schema, pipe } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { mountActivity, mountActivityLegend, type ActivityData, type ActivityView } from "workflow-renderer/dashboard/activity.ts";
 import { Activity } from "../workflow-activity";
 import type { WorkflowGraph } from "../workflow-graphs";
@@ -40,7 +40,9 @@ interface DiagramProps {
   showLegend?: boolean;
 }
 
-export function Diagram({ graph, machine, select, showLegend = false }: DiagramProps) {
+// SQLite polls rebuild the graph even when only step records changed. Redrawing would
+// interrupt a drag and close the task dialog for an unchanged activity snapshot.
+export const Diagram = memo(function Diagram({ graph, machine, select, showLegend = false }: DiagramProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<ActivityView | undefined>(undefined);
   const [activity, setActivity] = useState<Activity | null>();
@@ -91,4 +93,5 @@ export function Diagram({ graph, machine, select, showLegend = false }: DiagramP
     </div>}
     <div ref={host} />
   </>;
-}
+}, (previous, next) => previous.machine === next.machine && previous.select === next.select
+  && previous.showLegend === next.showLegend && Equal.equals(previous.graph, next.graph));

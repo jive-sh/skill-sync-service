@@ -85,8 +85,12 @@ test("the chosen computer supplies the diagram, child links, connection labels a
   expect(diagram()?.textContent?.match(/Task counts and metrics unavailable/g)).toHaveLength(1);
   expect(tab().querySelector(".workflow-bar")).toBeNull();
   expect(tab().querySelector(".workflow-bar button")).toBeNull();
+  const zoom = () => diagram()?.querySelector('[aria-label="Reset zoom"]')?.textContent;
+  diagram()?.querySelector<HTMLButtonElement>('[aria-label="Zoom in"]')!.click();
+  expect(zoom()).toBe("125%");
   find()!.click();
   await until(() => !!diagram()?.textContent?.includes(unsafe));
+  expect(zoom()).toBe("100%");
   expect(diagram()?.querySelector("img")).toBeNull();
   expect(tab().querySelector("img")).toBeNull();
   expect(tab().querySelector(".workflow-connections")?.textContent).toContain(unsafe);
@@ -197,16 +201,17 @@ test("Skill refinement shows the shared activity diagram with the SQLite dashboa
   document.body.append(host);
   const root = createRoot(host);
   try {
-    root.render(createElement(RefinementSteps, {
+    const renderReport = (runs: number) => root.render(createElement(RefinementSteps, {
       machine: computer,
       graph: {
         workflow: "Watch", declared: true,
         steps: [{ name: "Find", workflow: null, runs: "agentic", description: "Find comments" }],
-        edges: parent.edges.map(edge => ({ ...edge, runs: 3 })),
+        edges: parent.edges.map(edge => ({ ...edge, runs })),
         undeclared: [{ from: "Find", to: "Review", runs: 1 }],
       },
       box: () => ({ title: "Find", href: "#refinement", body: "3 calls" }),
     }));
+    renderReport(3);
     await until(() => !!show);
     expect(requests).toHaveLength(1);
     expect(host.textContent).toContain("3 calls");
@@ -220,11 +225,28 @@ test("Skill refinement shows the shared activity diagram with the SQLite dashboa
     const editor = () => [...host.querySelectorAll("div")].find(element => element.shadowRoot)?.shadowRoot;
     await until(() => !!editor()?.querySelector(".workflow-summary")?.textContent?.includes("p90: 5s"));
     expect(editor()?.querySelector(".key-toggle:not([hidden])")).not.toBeNull();
+    await until(() => !!editor()?.querySelector(".flow:not(.measuring) .queued:not(:disabled)"));
+    const zoom = () => editor()?.querySelector('[aria-label="Reset zoom"]')?.textContent;
+    editor()?.querySelector<HTMLButtonElement>('[aria-label="Zoom out"]')!.click();
+    expect(zoom()).toBe("80%");
+    const current = editor()?.querySelector(".flow");
+    editor()?.querySelector<HTMLButtonElement>(".queued:not(:disabled)")!.click();
+    const dialog = editor()?.querySelector("dialog[open]");
+    expect(dialog?.textContent).toContain("Task 37");
+    // The SQLite figures poll updates step records independently of the activity snapshot.
+    renderReport(4);
+    await until(() => !!host.textContent?.includes("(4 runs)"));
+    expect(dialog?.hasAttribute("open")).toBe(true);
+    expect(editor()?.querySelector(".flow") === current).toBe(true);
+    expect(zoom()).toBe("80%");
+    dialog?.querySelector<HTMLButtonElement>('[aria-label="Close task list"]')!.click();
     host.querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
     await until(() => requests.length === 3);
     requests[2]!.reply(Response.json(null, { status: 404 }));
     await until(() => !host.querySelector(".workflow-bar"));
     expect(editor()?.querySelector(".workflow-summary")?.textContent).toBe("Task counts and metrics unavailable");
+    await until(() => !!editor()?.querySelector(".flow:not(.measuring) [data-step='step-0']"));
+    expect(zoom()).toBe("80%");
   } finally {
     root.unmount();
     host.remove();
