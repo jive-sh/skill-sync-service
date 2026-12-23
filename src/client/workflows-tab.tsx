@@ -1,6 +1,6 @@
 import { Effect, Equal, Exit, pipe } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { drawWorkflow, type DrawnWorkflow } from "workflow-renderer/dashboard/view.ts";
 import { z } from "zod";
@@ -102,9 +102,16 @@ function keyboardControls({ canvas, steps, edges }: { canvas: HTMLElement } & Pi
   }
 }
 
-const mountLegend = (element: HTMLDivElement | null) => {
-  if (element) element.replaceChildren(workflowLegend());
-};
+function useMediaQuery(query: string) {
+  const [media] = useState(() => window.matchMedia(query));
+  const [matches, setMatches] = useState(media.matches);
+  useEffect(() => {
+    const changed = () => setMatches(media.matches);
+    media.addEventListener("change", changed);
+    return () => media.removeEventListener("change", changed);
+  }, [media]);
+  return matches;
+}
 
 interface DiagramProps {
   graph: WorkflowGraph;
@@ -116,13 +123,8 @@ function Diagram({ graph, graphs, select }: DiagramProps) {
   const host = useRef<HTMLDivElement>(null);
   const [enlarged, setEnlarged] = useState(false);
   const [status, setStatus] = useState("");
-  const [theme] = useState(() => window.matchMedia("(prefers-color-scheme: dark)"));
-  const [dark, setDark] = useState(theme.matches);
-  useEffect(() => {
-    const changed = () => setDark(theme.matches);
-    theme.addEventListener("change", changed);
-    return () => theme.removeEventListener("change", changed);
-  }, [theme]);
+  const dark = useMediaQuery("(prefers-color-scheme: dark)");
+  const touch = useMediaQuery("(pointer: coarse)");
 
   useLayoutEffect(() => {
     // Import is asynchronous. Each attempt gets its own DOM, even if another graph opens before it finishes.
@@ -143,12 +145,12 @@ function Diagram({ graph, graphs, select }: DiagramProps) {
       const scale = width > frame.clientWidth ? frame.clientWidth / width : 1;
       canvas.style.setProperty("--fit-width", String(scale));
     };
-    const observer = new ResizeObserver(fit);
+    const observer = touch ? undefined : new ResizeObserver(fit);
     async function draw() {
       const diagram = await workflowDiagram(graph);
       if (disposed) return;
       const view = await drawWorkflow({
-        canvas, panel, xml: diagram.xml, dark, touch: window.matchMedia("(pointer: coarse)").matches,
+        canvas, panel, xml: diagram.xml, dark, touch,
         enterStep: ({ step }) => {
           const name = diagram.steps.get(step)?.workflow;
           if (!name || !graphs.some(child => child.name === name)) return false;
@@ -175,8 +177,10 @@ function Diagram({ graph, graphs, select }: DiagramProps) {
         throw new Error("Incomplete workflow diagram");
       }
       keyboardControls({ canvas, steps: diagram.steps, edges: diagram.edges });
-      observer.observe(frame);
-      fit();
+      if (observer) {
+        observer.observe(frame);
+        fit();
+      }
       setStatus("");
     }
     void draw().catch(() => {
@@ -188,24 +192,23 @@ function Diagram({ graph, graphs, select }: DiagramProps) {
     });
     return () => {
       disposed = true;
-      observer.disconnect();
+      observer?.disconnect();
       drawn?.destroy();
       container.replaceChildren();
     };
-  }, [graph, graphs, select, dark]);
+  }, [graph, graphs, select, dark, touch]);
 
   return <>
     <div className="workflow-bar">
       <strong>{graph.name}</strong>
-      <button type="button" disabled={!!status} onClick={() => setEnlarged(!enlarged)}>{enlarged ? "Fit width" : "Enlarge"}</button>
+      {!touch && <button type="button" disabled={!!status} onClick={() => setEnlarged(!enlarged)}>{enlarged ? "Fit width" : "Enlarge"}</button>}
     </div>
     {graph.description && <p>{graph.description}</p>}
     <p className="muted">{graph.steps.some(step => step.workflow !== null)
       ? "Select a box marked + to see its steps. Select an arrow to see how the workflows connect."
       : "Select a step to see what it does. Select an arrow to see when that path applies."}</p>
-    <div ref={mountLegend} />
     <div role="status">{status}</div>
-    <div ref={host} className={enlarged ? "workflow-enlarged" : ""} />
+    <div ref={host} className={!touch && enlarged ? "workflow-enlarged" : ""} />
     <details className="workflow-connections">
       <summary>{graph.edges.length} {graph.edges.length === 1 ? "connection" : "connections"}</summary>
       <ul>{graph.edges.map((edge, index) => <li key={index}><b>{connection(edge)}</b>{edge.when && " · " + condition(edge)}</li>)}</ul>
@@ -214,6 +217,10 @@ function Diagram({ graph, graphs, select }: DiagramProps) {
 }
 
 function WorkflowsTab({ source }: { source: WorkflowsSource }) {
+  const [legend] = useState(workflowLegend);
+  const mountLegend = useCallback((element: HTMLDivElement | null) => {
+    if (element) element.replaceChildren(legend);
+  }, [legend]);
   const [snapshot, setSnapshot] = useState<ReturnType<WorkflowsSource["current"]>>({ active: false, machines: [] });
   const [computer, setComputer] = useState("");
   const [selected, select] = useState("");
@@ -269,6 +276,7 @@ function WorkflowsTab({ source }: { source: WorkflowsSource }) {
         {[...choices].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label>
     </div>
+    <div ref={mountLegend} />
     {graph ? <Diagram graph={graph} graphs={graphs} select={select} /> : <p role="status">{status}</p>}
   </>;
 }

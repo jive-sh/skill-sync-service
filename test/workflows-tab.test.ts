@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import type { drawWorkflow } from "workflow-renderer/dashboard/view.ts";
 import type { WorkflowGraph } from "../src/workflow-graphs";
@@ -117,25 +117,59 @@ test("the chosen computer supplies the diagram, child links, keyboard targets an
   await until(() => tab().querySelector(".workflow-bar strong")?.textContent === "Watch");
 });
 
-test("refresh distinguishes an old daemon, no workflows, a failure and an offline computer", async () => {
+test("the legend stays open while loading, with an old daemon, no workflows, an error or no online computer", async () => {
+  const legend = tab().querySelector<HTMLDetailsElement>(".workflow-legend")!;
+  expect(legend.querySelector("summary")?.textContent).toBe("Diagram legend");
+  legend.open = true;
+  const expectOpenLegend = () => {
+    expect(tab().querySelector(".workflow-legend")).toBe(legend);
+    expect(legend.open).toBe(true);
+    expect(tab().querySelectorAll(".workflow-filters select")).toHaveLength(2);
+  };
   requests[0]!.reply(Response.json({ graphs: null }));
   await until(() => tab().textContent!.includes("hasn’t reported"));
+  expectOpenLegend();
   expect(tab().textContent).toContain("Skill Sync 0.40.2 or later");
   refresh(computer);
   await until(() => requests.length === 2);
   requests[1]!.reply(Response.json({ graphs: [] }));
   await until(() => tab().textContent!.includes("has no workflows"));
+  expectOpenLegend();
   refresh(computer);
   await until(() => requests.length === 3);
   requests[2]!.reply(Response.json({ graphs: [parent] }, { status: 503 }));
   await until(() => tab().textContent!.includes("Could not load"));
+  expectOpenLegend();
   snapshot.machines = [{ id: computer, online: false }];
   refresh();
   await until(() => tab().textContent!.includes("is offline"));
+  expectOpenLegend();
   expect(requests).toHaveLength(3);
   snapshot.machines = [];
   refresh();
   await until(() => tab().textContent!.includes("No computers"));
+  expectOpenLegend();
+});
+
+test("a touch screen keeps the open legend and uses the renderer's own zoom controls", async () => {
+  const original = window.matchMedia.bind(window);
+  const media = spyOn(window, "matchMedia").mockImplementation(query => {
+    const result = original(query);
+    if (query === "(pointer: coarse)") Object.defineProperty(result, "matches", { value: true });
+    return result;
+  });
+  try {
+    const legend = tab().querySelector<HTMLDetailsElement>(".workflow-legend")!;
+    legend.open = true;
+    requests[0]!.reply(Response.json({ graphs: [child] }));
+    await until(() => drawings.length === 1);
+    expect(drawings[0]!.touch).toBe(true);
+    expect(tab().querySelector(".workflow-bar button")).toBeNull();
+    expect(tab().querySelector(".workflow-legend")).toBe(legend);
+    expect(legend.open).toBe(true);
+  } finally {
+    media.mockRestore();
+  }
 });
 
 test("switching machines cancels the previous request and closing the tab disposes an unfinished drawing", async () => {
