@@ -73,7 +73,7 @@ afterAll(async () => {
 const roots = () => [...tab().querySelectorAll("div")].flatMap(element => element.shadowRoot ? [element.shadowRoot] : []);
 const key = () => roots()[0]?.querySelector<HTMLButtonElement>(".key-toggle");
 const diagram = () => roots()[1]?.querySelector<HTMLElement>(".editor");
-const find = () => diagram()?.querySelector<HTMLButtonElement>('.copy[aria-label="Find"]');
+const find = () => diagram()?.querySelector<HTMLButtonElement>('.stage .copy[aria-label="Find"]');
 
 test("the chosen computer supplies the diagram, child links, connection labels and safe text for old daemons", async () => {
   expect(requests[0]!.url.pathname).toBe("/dashboard/workflows");
