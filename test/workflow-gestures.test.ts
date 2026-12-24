@@ -293,11 +293,12 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     });
     await page.mouse.move(x, y);
     const session = phone ? await page.context().newCDPSession(page) : undefined;
+    const release = Date.now() / 1000;
     if (session) {
       const points = (gap: number) => [{ id: 1, x: x - gap, y }, { id: 2, x: x + gap, y }];
-      await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(40) });
-      await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(60) });
-      await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(40), timestamp: release - 1 });
+      await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(60), timestamp: release - .8 });
+      await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp: release - .6 });
     } else {
       await page.mouse.wheel(0, -150);
     }
@@ -305,10 +306,10 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     const zoom = await reset.innerText();
     const zoomed = await viewport(canvas);
     expect(Math.round(zoomed.width / initial.width * 100) + "%").toBe(zoom);
-    const input = await canvas.evaluateHandle(el => {
+    const input = await page.evaluateHandle(() => {
       const events: string[] = [];
       for (const type of ["touchstart", "touchend", "pointerdown", "pointermove", "pointerup", "pointercancel", "focus", "click"]) {
-        el.addEventListener(type, event => {
+        document.addEventListener(type, event => {
           const target = event.composedPath()[0] as Element;
           events.push(type + " " + target.tagName + "." + target.className + (event instanceof PointerEvent ? " " + event.pointerId : ""));
         }, true);
@@ -316,9 +317,10 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
       return events;
     });
     if (session) {
-      await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
-      await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + 22, y: y - 60 }] });
-      await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      // Stop the finger before lifting it so the next tap opens the list instead of stopping a fling.
+      await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }], timestamp: release - .4 });
+      await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + 22, y: y - 60 }], timestamp: release - .2 });
+      await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp: release });
     } else await drag({ canvas, dx: 22, dy: -60 });
     const moved = await viewport(canvas);
     expect(Math.abs(moved.x - zoomed.x - 22)).toBeLessThan(1);
