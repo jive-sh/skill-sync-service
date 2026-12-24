@@ -34,7 +34,8 @@ export const activity = {
   runtime: { asOf: 1700000001000, workflow: measurements, steps: { Find: find }, edges: {} },
 } as const satisfies Activity;
 
-const writer = { icon: "anthropic", name: "claude-opus-5-5" };
+// A managed device can report the exact model and connector without a provider icon.
+const writer = { icon: "", name: "claude-opus-5-5" };
 const classifier = { icon: "typesafe", name: "Jev" };
 export const modelGroups = {
   writing: { kind: "agent", title: "Drafting", choices: [writer, writer] },
@@ -42,7 +43,7 @@ export const modelGroups = {
 } as const;
 export const modelReadings = {
   writing: { active: 1, choices: [
-    { ...writer, connector: "Personal", windows: [{ window: "5h", remainingPercent: 0 }] },
+    { ...writer, icon: "anthropic", connector: "Personal", windows: [{ window: "5h", remainingPercent: 0 }] },
     { ...writer, connector: "Studio", windows: [
       { window: "5h", remainingPercent: 62.5 }, { window: "7d", remainingPercent: null },
     ] },

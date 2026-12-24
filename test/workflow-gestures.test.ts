@@ -377,6 +377,8 @@ async function checkModels({ root, canvas, flow, phone }: { root: Locator; canva
   expect(await choices.locator(".model-rank").allTextContents()).toEqual(["1", "2", "1"]);
   expect(await choices.locator(".model-name").allTextContents()).toEqual(["claude-opus-5-5", "claude-opus-5-5", "Jev"]);
   expect(await choices.locator(".model-connector").allTextContents()).toEqual(["Personal", "Studio", "Review team"]);
+  expect(await choices.locator(".model-identity .glyph").evaluateAll(icons => icons.map(icon => icon.getAttribute("data-symbol"))))
+    .toEqual(["anthropic", "anthropic", "typesafe"]);
   expect(await groups.locator('.model-choice[aria-current="true"] .model-connector').allTextContents()).toEqual(["Studio", "Review team"]);
   expect(await choices.locator(".model-allowance").allTextContents()).toEqual([
     "5h · 0% remaining", "5h · 62.5% remaining\n7d · Unavailable", "Subscription windows unsupported",
@@ -398,7 +400,10 @@ async function checkModels({ root, canvas, flow, phone }: { root: Locator; canva
 
   const models = flow.locator('.activity[data-step="step-2"] > .badges > button.model');
   expect(await models.count()).toBe(2);
+  expect(await models.locator('.glyph[data-symbol="anthropic"] > svg').count()).toBe(2);
+  expect(await models.first().getAttribute("aria-label")).toContain("claude-opus-5-5. Personal. Drafting · 1 of 2");
   const active = models.nth(1);
+  expect(await active.getAttribute("aria-label")).toContain("claude-opus-5-5. Studio. Drafting · 2 of 2");
   expect(await active.getAttribute("data-active")).toBe("true");
   expect(await models.first().getAttribute("data-active")).toBeNull();
   expect(await models.first().getAttribute("aria-label")).toContain("5h · 0% remaining");
