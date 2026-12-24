@@ -292,8 +292,8 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     });
     await page.mouse.move(x, y);
-    if (phone) {
-      const session = await page.context().newCDPSession(page);
+    const session = phone ? await page.context().newCDPSession(page) : undefined;
+    if (session) {
       const points = (gap: number) => [{ id: 1, x: x - gap, y }, { id: 2, x: x + gap, y }];
       await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(40) });
       await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(60) });
@@ -305,8 +305,17 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     const zoom = await reset.innerText();
     const zoomed = await viewport(canvas);
     expect(Math.round(zoomed.width / initial.width * 100) + "%").toBe(zoom);
-    if (phone) {
-      const session = await page.context().newCDPSession(page);
+    const input = await canvas.evaluateHandle(el => {
+      const events: string[] = [];
+      for (const type of ["touchstart", "touchend", "pointerdown", "pointermove", "pointerup", "pointercancel", "focus", "click"]) {
+        el.addEventListener(type, event => {
+          const target = event.composedPath()[0] as Element;
+          events.push(type + " " + target.tagName + "." + target.className + (event instanceof PointerEvent ? " " + event.pointerId : ""));
+        }, true);
+      }
+      return events;
+    });
+    if (session) {
       await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
       await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + 22, y: y - 60 }] });
       await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
@@ -319,9 +328,18 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     expect(await page.evaluate(() => ({ scroll: scrollY, scale: visualViewport?.scale }))).toEqual(before);
 
     if (measured) {
+      const target = await waiting.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        const frame = el.closest(".canvas")!.getBoundingClientRect();
+        const hit = (el.getRootNode() as ShadowRoot).elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return { inside: box.left >= frame.left && box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom,
+          hit: hit === el, box: box.toJSON(), frame: frame.toJSON() };
+      });
+      expect(target).toMatchObject({ inside: true, hit: true });
       if (phone) await waiting.tap();
       else await waiting.click();
       const dialog = root.locator("dialog[open]");
+      expect({ events: await input.jsonValue(), target, errors, opened: await dialog.count() }).toMatchObject({ opened: 1 });
       expect(await dialog.locator("h2").innerText()).toBe("1 waiting now");
       expect(await dialog.innerText()).toContain("Task 37");
       await dialog.getByRole("button", { name: "Close task list" }).click();
