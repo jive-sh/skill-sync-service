@@ -25,7 +25,7 @@
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "typescript": "^5.9.3",
-    "workflow-renderer": "npm:@jive-sh/workflow-platform@3.0.0",
+    "workflow-renderer": "npm:@jive-sh/workflow-platform@3.1.0",
     "wrangler": "^4.0.0",
     "zod": "4.6.7"
   },

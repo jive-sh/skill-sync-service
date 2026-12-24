@@ -27,6 +27,19 @@ skill-sync 0.32 or 0.33 must also sign with that key. Computers that migration 0
 (`machine-<n>`) have no ID: they start no session until someone names them, by `skill-sync login --id <id>` or a
 dashboard rename.
 
+## Inspect a workflow
+
+Open [Workflows](https://skill-sync.jive.sh/#workflows) and choose a computer and a workflow.
+[Skill refinement](https://skill-sync.jive.sh/#refinement) shows the same diagram above the step records.
+Drag in any direction to pan. Scroll or pinch to zoom. Select the zoom percentage to return to the start.
+
+Hover over an arrow to trace its path. A small semicircle on a vertical line marks a crossing where
+the paths stay separate. When paths lead to the same step or end state, each arrow meets a separate
+peak on the merge. A task takes one path through the merge.
+
+If the computer reports activity, select a waiting count to see the tasks. The badge on each step’s
+lower-right corner shows the selected metric.
+
 ## Connect an MCP client
 
 A remote client can inspect workflows and submit events to selected computers over the daemon’s
