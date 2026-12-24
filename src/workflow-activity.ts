@@ -4,6 +4,28 @@ import { Schema } from "effect";
 // task payloads, notes or diagnostic text belong in a workflow inspection response.
 const name = Schema.NonEmptyString.check(Schema.isMaxLength(256));
 const id = name.check(Schema.isPattern(/^(?!__proto__$|prototype$|constructor$).+$/u));
+const value = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+// Match the platform's public display labels. An unbound choice has an empty icon.
+const displayLabel = name.check(Schema.makeFilter(text => !!text.trim() && !/[\\/@\u0000-\u001f]/u.test(text)));
+const allowance = Schema.Struct({
+  window: displayLabel,
+  remainingPercent: Schema.NullOr(value.check(Schema.isLessThanOrEqualTo(100))),
+});
+const modelFields = {
+  icon: Schema.Union([Schema.Literal(""), displayLabel]), name: displayLabel,
+  connector: Schema.optionalKey(displayLabel),
+  windows: Schema.optionalKey(Schema.NullOr(Schema.Array(allowance))),
+};
+const boundWindows = Schema.makeFilter(({ windows, connector }: Schema.Struct<typeof modelFields>["Type"]) =>
+  !windows?.length || connector !== undefined);
+const model = Schema.Struct(modelFields).check(boundWindows);
+const classifier = Schema.Struct({ ...modelFields, kind: Schema.Literal("classification") }).check(boundWindows);
+const choices = Schema.Array(model).check(Schema.isNonEmpty());
+const group = Schema.Struct({
+  kind: Schema.Literals(["agent", "decision"]), title: Schema.optionalKey(name), choices,
+});
+const groupReading = Schema.Struct({ active: Schema.NullOr(count), choices });
 const node = { id, title: name, originalId: Schema.optionalKey(id) };
 const trigger = { id, originalId: Schema.optionalKey(id) };
 const input = Schema.Union([
@@ -20,22 +42,19 @@ const step = {
 };
 const workflow = Schema.Struct({
   ...node,
+  modelGroups: Schema.optionalKey(Schema.Record(Schema.String, group)),
   inputs: Schema.Array(input),
   steps: Schema.Array(Schema.Union([
     Schema.Struct({ ...step, kind: Schema.Literals(["code", "human"]) }),
     Schema.Struct({ ...step, kind: Schema.Literal("subworkflow"), workflow: name }),
-    Schema.Struct({ ...step, kind: Schema.Literal("agent"), models: Schema.optionalKey(Schema.Array(Schema.Struct({ icon: name, name }))) }),
-    Schema.Struct({ ...step, kind: Schema.Literal("decision"), models: Schema.Array(
-      Schema.Struct({ icon: name, name, kind: Schema.Literal("classification") }),
-    ) }),
+    Schema.Struct({ ...step, kind: Schema.Literal("agent"), modelGroup: Schema.optionalKey(id), models: Schema.optionalKey(Schema.Array(model)) }),
+    Schema.Struct({ ...step, kind: Schema.Literal("decision"), modelGroup: Schema.optionalKey(id), models: Schema.Array(classifier) }),
   ])),
   edges: Schema.Array(Schema.Struct({ id, from: id, to: id, guard: Schema.optionalKey(Schema.String) })),
   ends: Schema.optionalKey(Schema.Array(Schema.Struct(node))),
 });
 
-const value = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
-const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
-const stats = Schema.Struct({ total: value, p50: value, p90: value, p99: value });
+const stats = Schema.Struct({ total: value, average: Schema.optionalKey(value), p50: value, p90: value, p99: value });
 const account = { provider: name, model: name, stats };
 const window = Schema.Struct({
   count: Schema.NullOr(count), completed: Schema.NullOr(count),
@@ -55,7 +74,37 @@ const measurements = Schema.Struct({
   windows: Schema.Struct({ "1": window, "24": window, "168": window }),
 });
 const readings = Schema.Record(Schema.String, measurements);
-const runtime = Schema.Struct({ asOf: value, workflow: measurements, steps: readings, edges: readings, ends: Schema.optionalKey(readings) });
+const runtime = Schema.Struct({
+  asOf: value, workflow: measurements, steps: readings, edges: readings, ends: Schema.optionalKey(readings),
+  modelGroups: Schema.optionalKey(Schema.Record(Schema.String, groupReading)),
+});
+
+// The active index refers to a declaration slot. Two connectors may serve the same model.
+function matchesChoices({ declared, reported }: { declared: typeof choices.Type; reported: typeof choices.Type }) {
+  return declared.length === reported.length && reported.every((choice, index) => {
+    const slot = declared[index]!;
+    return choice.name === slot.name && (!slot.connector || !choice.connector || slot.connector === choice.connector);
+  });
+}
+
+const validId = Schema.is(id);
+function validGroups({ workflow: graph, runtime: snapshot }: { workflow: typeof workflow.Type; runtime: typeof runtime.Type }) {
+  const groups = new Map(graph.modelGroups && Object.entries(graph.modelGroups));
+  if (![...groups.keys()].every(validId)) return false;
+  for (const step of graph.steps) {
+    if (step.kind !== "agent" && step.kind !== "decision") continue;
+    if (step.modelGroup === undefined) continue;
+    const declaration = groups.get(step.modelGroup);
+    if (declaration?.kind !== step.kind) return false;
+    if (step.models?.length && !matchesChoices({ declared: declaration.choices, reported: step.models })) return false;
+  }
+  if (!snapshot.modelGroups) return true;
+  return Object.entries(snapshot.modelGroups).every(([key, { active, choices }]) => {
+    const declaration = groups.get(key);
+    return declaration !== undefined && matchesChoices({ declared: declaration.choices, reported: choices })
+      && (active === null || choices[active]?.connector !== undefined);
+  });
+}
 
 export const Activity = Schema.Struct({ workflow, runtime }).check(Schema.makeFilter(({ workflow, runtime }) => {
   const inputs = workflow.inputs.map(input => input.id);
@@ -63,7 +112,8 @@ export const Activity = Schema.Struct({ workflow, runtime }).check(Schema.makeFi
   const ends = new Set(workflow.ends?.map(end => end.id));
   const edges = new Set(workflow.edges.map(edge => edge.id));
   const nodes = new Set([...inputs, ...steps, ...ends]);
-  return nodes.size === inputs.length + workflow.steps.length + (workflow.ends?.length ?? 0)
+  return validGroups({ workflow, runtime })
+    && nodes.size === inputs.length + workflow.steps.length + (workflow.ends?.length ?? 0)
     && edges.size === workflow.edges.length
     && workflow.edges.every(edge => nodes.has(edge.from) && (steps.has(edge.to) || ends.has(edge.to)))
     && Object.keys(runtime.steps).every(key => steps.has(key))

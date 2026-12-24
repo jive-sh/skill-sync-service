@@ -31,20 +31,30 @@ dashboard rename.
 
 Open [Workflows](https://skill-sync.jive.sh/#workflows) and choose a computer and a workflow.
 [Skill refinement](https://skill-sync.jive.sh/#refinement) shows the same diagram above the step records.
-Drag in any direction to pan. Scroll or pinch to zoom. Select the zoom percentage to return to the start.
+Drag in any direction to pan. Scroll or pinch to zoom. Select **Recenter** to return to the start at 100% zoom.
 
-Hover over an arrow to trace its path. A small semicircle on a vertical line marks a crossing where
-the paths stay separate. A decision has one point at the top and one arrow from the bottom for each
-answer. At a merge, each incoming arrow meets a separate peak and a single arrow leads to the next
-step or end state. A task takes one path through the merge.
+Start at the named trigger. Each label along the bottom of a step names an outcome. Follow its line
+to the matching queue or end state. Hover over a line or focus a label to highlight the route.
+A semicircle marks a crossing where the paths stay separate. At a merge, each incoming path meets
+a separate peak. A task takes one of those paths and continues along the single line below.
 
 If the computer reports activity, the diagram opens in **In progress**. Select a waiting or running
 count to see the current tasks.
 
 Select **Finished** and choose a time period. Each step, queue and end state shows how many of the tasks
 that finished in that period reached it and what percentage of the total they represent. A task that
-retries a step counts once there. Choose a metric and statistic to see the result on each step’s
-lower-right corner. **Unavailable** means the computer didn’t report enough history.
+retries a step counts once there. The upper-right badge shows the count and percentage above the
+selected metric. **Average** uses the measurements the computer recorded, including repeated visits.
+Older reports without a mean show **Average: Unavailable**. A measured zero appears as zero.
+
+When the workflow has model groups, hover over or tap a model icon to see its connector, priority and
+remaining allowance. **Model groups** lists the choices in order. **Step assignments** shows which group
+each agent or decision step uses. Both sections are read-only. **Active** identifies the choice for new
+tasks, even while you’re inspecting finished tasks.
+
+**0% remaining** means the allowance is exhausted. **Unavailable** means the computer could not supply
+a reading. Some connectors don’t support subscription windows. **No eligible model** means no choice can
+take a new task. **Active model unknown** means the computer didn’t report its current choice.
 
 ## Connect an MCP client
 
@@ -167,8 +177,14 @@ A brand-new credential is refused by D1 for a few seconds, so the deploy asks D1
 Daemons upgrade themselves from npm within five minutes of a publish, so the service must be ready
 for a new daemon before that daemon exists:
 
-1. Deploy the service first, and wait for its pipeline to finish.
-2. Then publish the `@jive-sh/skill-sync` version that needs it.
+1. For a diagram update, pin the published `@jive-sh/workflow-platform` release under the
+   `workflow-renderer` alias and update `bun.lock`. Keep the patched SQLite dashboard on
+   `@jive-sh/workflow-platform` 0.7.0. The audit runs Chrome against the built assets in both tabs.
+2. Deploy the service and wait for its pipeline to finish. Before publishing a daemon with new activity
+   fields, use a signed-in test computer to check its report through `GET /dashboard/workflows`
+   with the `machine` and `workflow` query parameters. Check that the response includes the expected
+   readings and that both tabs still show reports from older computers.
+3. Publish the `@jive-sh/skill-sync` version that needs the new fields.
 
 When a service change would break the daemons already running, the service accepts both the old and
 the new protocol for exactly one release. The release after that removes the old protocol, and the

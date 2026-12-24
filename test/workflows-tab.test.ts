@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { activity } from "./activity-fixture";
+import { activity, groupedActivity } from "./activity-fixture";
 import type { WorkflowGraph } from "../src/workflow-graphs";
 
 const computer = "Desk & café";
@@ -188,6 +188,28 @@ test("the tab loads only the chosen workflow and refreshes on demand, with an un
   expect(diagram()?.textContent).not.toContain("Task 37");
 });
 
+test("refresh replaces model readings and rejects private data before rendering it", async () => {
+  requests[0]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  await until(() => requests.length === 2);
+  requests[1]!.reply(Response.json(groupedActivity));
+  const panels = () => diagram()?.querySelector(".model-panels");
+  await until(() => !!panels()?.textContent?.includes("Studio"));
+  const reload = () => tab().querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
+  reload();
+  await until(() => requests.length === 3);
+  requests[2]!.reply(Response.json({ workflow: groupedActivity.workflow, runtime: activity.runtime }));
+  await until(() => !!panels()?.textContent?.includes("Active model unknown"));
+  expect(panels()?.textContent).not.toContain("Studio");
+  reload();
+  await until(() => requests.length === 4);
+  requests[3]!.reply(Response.json({ ...groupedActivity, runtime: {
+    ...groupedActivity.runtime, modelGroups: { writing: { ...groupedActivity.runtime.modelGroups.writing, token: "private" } },
+  } }));
+  await until(() => !!tab().textContent?.includes("Could not load activity"));
+  expect(diagram()?.querySelector("#model-groups")).toBeNull();
+  expect(diagram()?.textContent).not.toContain("private");
+});
+
 test("Skill refinement shows the shared activity diagram with the SQLite dashboard's step records and links", async () => {
   const { createRoot } = await import("react-dom/client");
   const { createElement } = await import("react");
@@ -225,9 +247,10 @@ test("Skill refinement shows the shared activity diagram with the SQLite dashboa
     await until(() => requests.length === 2);
     expect(requests[1]!.url.searchParams.get("machine")).toBe(computer);
     expect(requests[1]!.url.searchParams.get("workflow")).toBe("Watch");
-    requests[1]!.reply(Response.json(activity));
+    requests[1]!.reply(Response.json(groupedActivity));
     const editor = () => [...host.querySelectorAll("div")].find(element => element.shadowRoot)?.shadowRoot;
     await until(() => !!editor()?.querySelector(".workflow-summary")?.textContent?.includes("1 waiting"));
+    expect(editor()?.querySelector("#step-assignments")?.textContent).toContain("Studio");
     editor()?.querySelector<HTMLButtonElement>('[data-mode="arrivals"]')!.click();
     expect(editor()?.querySelector(".workflow-summary")?.textContent).toContain("p90: 5s");
     editor()?.querySelector<HTMLButtonElement>('[data-mode="now"]')!.click();
@@ -245,12 +268,14 @@ test("Skill refinement shows the shared activity diagram with the SQLite dashboa
     await until(() => !!host.textContent?.includes("(4 runs)"));
     expect(dialog?.hasAttribute("open")).toBe(true);
     expect(editor()?.querySelector(".flow") === current).toBe(true);
+    expect(editor()?.querySelector("#step-assignments")?.textContent).toContain("Studio");
     expect(zoom()).toBe("80%");
     dialog?.querySelector<HTMLButtonElement>('[aria-label="Close task list"]')!.click();
     host.querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
     await until(() => requests.length === 3);
     requests[2]!.reply(Response.json(null, { status: 404 }));
     await until(() => !host.querySelector(".workflow-bar"));
+    expect(editor()?.querySelector("#model-groups")).toBeNull();
     expect(editor()?.querySelector(".workflow-summary")?.textContent).toBe("Task counts and metrics unavailable");
     await until(() => !!editor()?.querySelector(".flow:not(.measuring) [data-step='step-0']"));
     expect(zoom()).toBe("80%");

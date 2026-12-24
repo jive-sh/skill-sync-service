@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { activity } from "./activity-fixture";
+import { activity, groupedActivity } from "./activity-fixture";
 import { WorkflowHub } from "../src/mcp";
 import { renameMachine } from "../src/machines";
 import { sha256Hex } from "../src/util";
@@ -280,7 +280,9 @@ const inspect = (hub: WorkflowHub, name = "Watch") => hub.dashboard(new Request(
   { headers: { cookie: "skill_sync_session=opaque" } },
 ));
 
-test("only the advertised diagram on the chosen connection can supply activity, never MCP or a different daemon", async () => {
+test.each([
+  { version: "legacy", snapshot: activity }, { version: "grouped", snapshot: groupedActivity },
+])("only the chosen connection can supply $version activity, never MCP or a different daemon", async ({ snapshot }) => {
   const { a, b, hub, db } = await setup();
   hub.receive(a.owner, { ...report, workflowActivity: undefined });
   expect((await inspect(hub)).status).toBe(404);
@@ -294,17 +296,23 @@ test("only the advertised diagram on the chosen connection can supply activity, 
   expect(b.sent).toHaveLength(0);
   hub.receive(a.owner, { type: "workflowResult", id, ok: true, value: "private" });
   hub.receive(b.owner, { type: "workflowActivityUnavailable", id });
-  hub.receive(a.owner, { type: "workflowActivity", id, ...activity });
+  hub.receive(b.owner, { type: "workflowActivity", id, ...snapshot, workflow: { ...snapshot.workflow, title: "Other computer" } });
+  hub.receive(a.owner, { type: "workflowActivity", id, ...snapshot });
   const response = await pending;
   expect(response.headers.get("cache-control")).toBe("no-store");
-  expect(await response.json()).toEqual(activity);
+  expect(await response.json()).toEqual(snapshot);
   expect(db.serialize().includes(Buffer.from("Task 37"))).toBeFalse();
+  expect(db.serialize().includes(Buffer.from("Studio"))).toBeFalse();
 });
 
 test("rejects unadvertised data, oversized UTF-8 responses, wrong workflows and unavailable activity", async () => {
   const { a, hub } = await setup();
   hub.receive(a.owner, report);
   for (const payload of [
+    { ...groupedActivity, runtime: { ...groupedActivity.runtime, modelGroups: {
+      writing: { active: 0, choices: groupedActivity.runtime.modelGroups.writing.choices.map(choice =>
+        ({ ...choice, connectionId: "private" })) },
+    } } },
     { ...activity, workflow: { ...activity.workflow, id: "Inbox" } },
     { ...activity, workflow: { ...activity.workflow, steps: [{ ...activity.workflow.steps[0], credential: "private" }] } },
     { ...activity, runtime: { ...activity.runtime, workflow: { ...activity.runtime.workflow, running: [
@@ -331,7 +339,7 @@ test.each(["device", "session", "catalogue", "disconnected"])("activity cannot o
   if (change === "session") db.query("DELETE FROM sessions").run();
   if (change === "catalogue") hub.receive(a.owner, { ...report, graphs: [] });
   if (change === "disconnected") hub.disconnected(a.owner);
-  hub.receive(a.owner, { type: "workflowActivity", id: a.sent[0].id, ...activity });
+  hub.receive(a.owner, { type: "workflowActivity", id: a.sent[0].id, ...groupedActivity });
   const response = await pending;
   expect(response.ok).toBeFalse();
   expect(await response.json()).toBeNull();

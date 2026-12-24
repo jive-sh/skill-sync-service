@@ -3,7 +3,7 @@ import { chromium, type Browser, type Locator, type Page } from "playwright-core
 import { dashboardPage } from "../src/pages";
 import { workflowDiagram } from "../src/client/workflow-diagram";
 import type { WorkflowGraph } from "../src/workflow-graphs";
-import { activity } from "./activity-fixture";
+import { activity, groupedActivity, modelGroups, modelReadings } from "./activity-fixture";
 
 // Exercise the client assets produced by jive:cicd:build. Only the daemon and hub are simulated.
 const graph: WorkflowGraph = {
@@ -29,6 +29,17 @@ const graph: WorkflowGraph = {
   ],
 };
 const workflow = workflowDiagram(graph);
+const groupedWorkflow = {
+  ...workflow, modelGroups,
+  inputs: [{ id: "input-0", name: "timer", schedule: "Every hour" }],
+  edges: workflow.edges.map(edge => edge.from === "input-0" ? { ...edge, guard: "Hourly check" } : edge),
+  steps: workflow.steps.map(step => {
+    if (step.title === "Review") return { ...step, kind: "decision", modelGroup: "screening",
+      models: groupedActivity.workflow.steps[0].models, question: "Is a reply needed?" };
+    if (step.title === "Reply") return { ...step, kind: "agent", modelGroup: "writing", models: modelGroups.writing.choices };
+    return step;
+  }),
+};
 const { queued, windows } = activity.runtime.workflow;
 const running = [{ id: "43", title: "Task 43", since: 1700000000000 }];
 // Three tasks finished today. Two took the review path, one of them in the last hour.
@@ -53,6 +64,16 @@ const runtime = {
   }])),
   ends: { end: { running: [], queued: [], windows } },
 };
+const groupedRuntime = {
+  ...runtime, modelGroups: modelReadings,
+  workflow: { ...groupedActivity.runtime.workflow, running },
+  steps: Object.fromEntries(Object.entries(runtime.steps).map(([id, step]) => [id, {
+    ...step, windows: { ...step.windows, 24: {
+      ...step.windows[24], time: { ...windows[24].time, average: 2375 },
+    } },
+  }])),
+};
+type Report = "graph" | "legacy" | "grouped";
 const snapshot = {
   type: "snapshot", version: "test", publishedVersion: null, skills: [], accounts: [], machineIds: { local: "Desk" },
   machines: [{ key: "local", id: "Desk", online: true, folders: [], daemonVersion: "0.40.2", discordBot: null, slackBot: null }],
@@ -84,7 +105,9 @@ beforeAll(async () => {
 });
 afterAll(async () => { await browser?.close(); });
 
-async function serveDashboard(page: Page, measured: boolean, errors: string[], catalog = graph) {
+async function serveDashboard(page: Page, version: Report, errors: string[], catalog = graph) {
+  const measured = version !== "graph";
+  const data = version === "grouped" ? { workflow: groupedWorkflow, runtime: groupedRuntime } : { workflow, runtime };
   let reads = 0;
   await page.routeWebSocket("**/dashboard/live", socket => {
     socket.onMessage(() => { errors.push("Unexpected write to dashboard socket"); });
@@ -102,7 +125,7 @@ async function serveDashboard(page: Page, measured: boolean, errors: string[], c
         if (!url.searchParams.has("workflow")) return route.fulfill({ json: { graphs: [catalog], workflowActivity: measured || undefined } });
         if (!measured) return route.fulfill({ status: 404 });
         reads++;
-        return route.fulfill({ json: { workflow, runtime: { ...runtime, asOf: runtime.asOf + reads * 60_000 } } });
+        return route.fulfill({ json: { ...data, runtime: { ...data.runtime, asOf: runtime.asOf + reads * 60_000 } } });
       }
     }
     errors.push(request.url());
@@ -151,98 +174,135 @@ async function centerInCanvas({ canvas, target }: { canvas: Locator; target: Loc
   await drag({ canvas, ...delta });
 }
 
-const wireSelector = ".wires > [data-from][data-to]";
+const wireSelector = ".wires > path[data-from][data-to]";
 
 async function checkJunctions(flow: Locator, diagram = workflow) {
-  // Match each rendered polygon to its wire endpoints in screen coordinates. ELK can reorder the paths.
-  const junctions = await flow.evaluate((el, selector) => {
-    const lines = Array.from(el.querySelectorAll<SVGGeometryElement>(selector + "[marker-end]"), line => ({
+  const geometry = await flow.evaluate((el, selector) => {
+    const lines = Array.from(el.querySelectorAll<SVGPathElement>(selector), line => ({
       from: line.dataset.from, to: line.dataset.to,
       start: line.getPointAtLength(0).matrixTransform(line.getScreenCTM()!),
       end: line.getPointAtLength(line.getTotalLength()).matrixTransform(line.getScreenCTM()!),
     }));
-    return Array.from(el.querySelectorAll<SVGPolygonElement>(".merge > svg > polygon, .decision > svg > polygon"), polygon => {
-      const decision = !!polygon.closest(".decision");
+    const touches = (point: DOMPoint, end: DOMPoint) => Math.hypot(point.x - end.x, point.y - end.y) < 1;
+    const merges = Array.from(el.querySelectorAll<SVGPolygonElement>(".merge > svg > polygon"), polygon => {
       const points = Array.from(polygon.points, point => point.matrixTransform(polygon.getScreenCTM()!));
       const top = Math.min(...points.map(point => point.y));
       const bottom = Math.max(...points.map(point => point.y));
-      const peaks = points.filter(point => point.y === (decision ? bottom : top)).sort((a, b) => a.x - b.x);
-      const tips = points.filter(point => point.y === (decision ? top : bottom));
-      const sides = points.filter(point => point.y !== bottom && point.y !== top);
-      const upper = Math.min(...sides.map(point => point.y));
-      const lower = Math.max(...sides.map(point => point.y));
-      const shoulders = points.filter(point => point.y === (decision ? upper : lower));
-      const touches = (point: DOMPoint, end: DOMPoint) => Math.hypot(point.x - end.x, point.y - end.y) < 1;
-      const branches = peaks.map(peak => lines.filter(line => touches(peak, decision ? line.start : line.end))
-        .map(line => decision ? line.to : line.from));
-      const stem = lines.filter(line => tips.some(tip => touches(tip, decision ? line.end : line.start)));
+      const peaks = points.filter(point => point.y === top).sort((a, b) => a.x - b.x);
+      const tips = points.filter(point => point.y === bottom);
+      const shoulders = points.filter(point => point.y === Math.max(...points.filter(p => p.y < bottom).map(p => p.y)));
       const bounds = polygon.getBoundingClientRect();
-      const labelled = !decision || lines.filter(line => peaks.some(peak => touches(peak, line.start))).every(line => {
-        const label = el.querySelector('[data-edge="' + line.to!.slice("line:".length) + '"]')!.getBoundingClientRect();
-        return Math.hypot(line.end.x - label.left - label.width / 2, line.end.y - label.top) < 1;
-      });
-      let wrapped = false;
-      let fits = true;
-      if (decision) {
-        const question = polygon.closest(".decision")!.querySelector(".question")!;
-        const text = document.createRange();
-        text.selectNodeContents(question);
-        const rows = Array.from(text.getClientRects());
-        wrapped = rows.length > 1;
-        fits = rows.length > 0 && rows.every(row => row.left > bounds.left && row.right < bounds.right
-          && row.top > upper && row.bottom < lower);
-      }
       return {
-        decision, wrapped, fits, labelled, branches, tips: tips.length, stem: stem.map(line => decision ? line.from : line.to),
+        branches: peaks.map(peak => lines.filter(line => touches(peak, line.end)).map(line => line.from)),
+        stem: lines.filter(line => tips.some(tip => touches(tip, line.start))).map(line => line.to),
         flat: shoulders.length === 4 && new Set(shoulders.map(point => point.x)).size === 4,
-        centered: Math.abs(tips[0]!.x - (peaks[0]!.x + peaks.at(-1)!.x) / 2) < 1,
-        spaced: peaks.every((peak, index) => Math.abs(peak.x - bounds.left - bounds.width * (index + .5) / peaks.length) < 1),
+        centered: tips.length === 1 && Math.abs(tips[0]!.x - (peaks[0]!.x + peaks.at(-1)!.x) / 2) < 1,
+        spaced: peaks.every((peak, i) => Math.abs(peak.x - bounds.left - bounds.width * (i + .5) / peaks.length) < 1),
       };
     });
+    const outcomes = Array.from(el.querySelectorAll<SVGSVGElement>(".activity[data-step] > .outcomes > .outcome[data-outcome] > svg"), tip => {
+      const button = tip.parentElement!;
+      const id = button.dataset.outcome!;
+      const step = button.closest<HTMLElement>(".activity")!.dataset.step!;
+      const bounds = tip.getBoundingClientRect();
+      const label = el.querySelector('[data-edge="' + id + '"]')!;
+      const queue = label.getBoundingClientRect();
+      const wires = lines.filter(line => line.from === "node:" + step && line.to === "line:" + id);
+      return {
+        id, step, text: button.textContent, queue: label.querySelector(".guard")!.textContent,
+        connected: wires.length === 1 && touches(new DOMPoint(bounds.left + bounds.width / 2, bounds.bottom), wires[0]!.start)
+          && touches(new DOMPoint(queue.left + queue.width / 2, queue.top), wires[0]!.end),
+      };
+    });
+    return { merges, outcomes };
   }, wireSelector);
-  for (const decision of [false, true]) {
-    const groups = Map.groupBy(diagram.edges, edge => decision ? edge.from : edge.to);
-    const expected = [...groups].filter(([, edges]) => edges.length > 1);
-    const shapes = junctions.filter(shape => shape.decision === decision);
-    expect(shapes).toHaveLength(expected.length);
-    for (const [id, edges] of expected) {
-      const shape = shapes.find(item => item.stem.includes("node:" + id))!;
-      expect(shape).toMatchObject({ flat: true, centered: true, spaced: true, fits: true, labelled: true,
-        tips: 1, stem: ["node:" + id] });
-      expect(shape.branches.map(lines => lines.length)).toEqual(edges.map(() => 1));
-      expect(shape.branches.flat().sort()).toEqual(edges.map(edge => "line:" + edge.id).sort());
-      const stem = decision ? '[data-from="node:' + id + '"]' : '[data-to="node:' + id + '"]';
-      expect(await flow.locator(wireSelector + stem).count()).toBe(1);
-      if (decision) expect(await flow.locator(wireSelector + '[data-from="decision:' + id + '"]').count()).toBe(edges.length);
-    }
+  expect(await flow.locator('.decision, [data-from^="decision:"], [data-to^="decision:"]').count()).toBe(0);
+  const expected = [...Map.groupBy(diagram.edges, edge => edge.to)].filter(([, edges]) => edges.length > 1);
+  expect(geometry.merges).toHaveLength(expected.length);
+  for (const [id, edges] of expected) {
+    const shape = geometry.merges.find(item => item.stem.includes("node:" + id))!;
+    expect(shape).toMatchObject({ flat: true, centered: true, spaced: true, stem: ["node:" + id] });
+    expect(shape.branches.map(lines => lines.length)).toEqual(edges.map(() => 1));
+    expect(shape.branches.flat().sort()).toEqual(edges.map(edge => "line:" + edge.id).sort());
+    expect(await flow.locator(wireSelector + '[data-to="node:' + id + '"]').count()).toBe(1);
   }
-  return junctions;
+  const exits = diagram.edges.filter(edge => diagram.steps.some(step => step.id === edge.from));
+  expect(geometry.outcomes).toHaveLength(exits.length);
+  for (const edge of exits) {
+    const text = edge.guard ?? [...diagram.steps, ...diagram.ends ?? []].find(node => node.id === edge.to)!.title;
+    expect(geometry.outcomes.find(item => item.id === edge.id)).toEqual({
+      id: edge.id, step: edge.from, text, queue: text, connected: true,
+    });
+  }
+}
+
+// Check the compiled SVG in diagram units and CSS pixels. The horizontal break
+// must straddle the apex of a different path's semicircle at every zoom.
+async function checkCrossings(flow: Locator, scale: number) {
+  const result = await flow.evaluate(el => {
+    const paths = Array.from(el.querySelectorAll<SVGPathElement>(".wires > path"));
+    const arcs: { path: number; x: number; y: number; height: number }[] = [];
+    const gaps: { path: number; x: number; y: number; width: number }[] = [];
+    for (const [path, line] of paths.entries()) {
+      let previous: DOMPoint | undefined;
+      for (const match of line.getAttribute("d")!.matchAll(/([MLA])([^MLA]+)/g)) {
+        const numbers = match[2]!.trim().split(/\s+/).map(Number);
+        const point = new DOMPoint(numbers.at(-2), numbers.at(-1));
+        if (previous) {
+          const dx = point.x - previous.x, dy = point.y - previous.y;
+          const transform = line.getScreenCTM()!;
+          const length = Math.hypot(dx * transform.a, dy * transform.d);
+          if (match[1] === "A") {
+            const [rx, ry, rotation, large, sweep] = numbers;
+            if (rx !== 5 || ry !== 5 || rotation !== 0 || large !== 0 || sweep !== Number(dy > 0)
+              || dx !== 0 || Math.abs(dy) !== 10) throw new Error("Expected a right-facing semicircle of radius 5");
+            arcs.push({ path, x: point.x + rx, y: point.y - dy / 2, height: length });
+          } else if (match[1] === "M") {
+            if (dy !== 0 || Math.abs(dx) !== 6) throw new Error("Expected a horizontal gap of 6");
+            gaps.push({ path, x: point.x - dx / 2, y: point.y, width: length });
+          }
+        }
+        previous = point;
+      }
+    }
+    const paired = (a: { path: number; x: number; y: number }, b: typeof a) =>
+      a.path !== b.path && Math.hypot(a.x - b.x, a.y - b.y) < .001;
+    return {
+      markers: Array.from(el.querySelectorAll("path")).filter(path =>
+        path.hasAttribute("marker-end") || getComputedStyle(path).markerEnd !== "none").length,
+      heights: arcs.map(arc => arc.height), widths: gaps.map(gap => gap.width),
+      paired: arcs.every(arc => gaps.some(gap => paired(arc, gap))) && gaps.every(gap => arcs.some(arc => paired(arc, gap))),
+    };
+  });
+  expect(result.markers).toBe(0);
+  expect(result.heights.length).toBeGreaterThan(0);
+  expect(result.paired).toBe(true);
+  for (const height of result.heights) expect(height).toBeCloseTo(10 * scale, 4);
+  for (const width of result.widths) expect(width).toBeCloseTo(6 * scale, 4);
 }
 
 async function checkBadges(flow: Locator) {
-  const badges = await flow.locator(".activity > .step-metric").evaluateAll((pills, selector) => pills.map(pill => {
-    const card = pill.closest<HTMLElement>(".activity")!;
+  const badges = await flow.locator(".activity > .step-count.finished").evaluateAll(items => items.map(item => {
+    const badge = item.getBoundingClientRect();
+    const card = item.parentElement!;
     const box = card.getBoundingClientRect();
-    const metric = pill.getBoundingClientRect();
-    const count = card.querySelector(".step-count")!.getBoundingClientRect();
-    const copy = card.querySelector(".copy")!.getBoundingClientRect();
-    const wire = card.closest(".flow")!.querySelector<SVGGeometryElement>(selector + '[data-from="node:' + card.dataset.step + '"]')!;
-    const outlet = wire.getPointAtLength(0).matrixTransform(wire.getScreenCTM()!);
+    const visits = item.querySelector(":scope > .visits")!.getBoundingClientRect();
+    const metric = item.querySelector<HTMLElement>(":scope > .step-metric")!;
     return {
-      label: pill.textContent,
-      corner: metric.top < box.bottom && metric.bottom > box.bottom && metric.left < box.right && metric.right > box.right,
-      aligned: Math.abs(metric.right - count.right) < 1,
-      clear: metric.top >= copy.bottom && pill.scrollWidth <= pill.clientWidth,
-      arrowClear: outlet.x < metric.left || outlet.y >= metric.bottom - 1,
+      label: metric.textContent,
+      corner: badge.top < box.top && badge.bottom > box.top && badge.left < box.right && badge.right > box.right,
+      stacked: visits.bottom <= metric.getBoundingClientRect().top && metric.scrollWidth <= metric.clientWidth + 1,
+      clear: badge.bottom <= card.querySelector(".copy .name")!.getBoundingClientRect().top + 1,
     };
-  }), wireSelector);
+  }));
   expect(badges).toHaveLength(workflow.steps.length);
-  for (const badge of badges) expect(badge).toMatchObject({ corner: true, aligned: true, clear: true, arrowClear: true });
+  for (const badge of badges) expect(badge).toMatchObject({ corner: true, stacked: true, clear: true });
   return badges;
 }
 
 const cases = ["workflows", "refinement"].flatMap(tab => [390, 1280].flatMap(width =>
-  [true, false].map(measured => ({ tab, width, measured }))));
+  (["light", "dark"] as const).flatMap(colorScheme =>
+    (["graph", "legacy", "grouped"] as const).map(version => ({ tab, width, version, colorScheme })))));
 
 const questions = [
   { name: "Did all required tests pass", answers: ["Yes", "No"] },
@@ -262,28 +322,44 @@ const releaseGraph: WorkflowGraph = {
   ],
 };
 
-test.each([390, 1280])("each decision answer has its own arrow at %i px", async width => {
+test.each([390, 1280])("each answer connects its task to a matching queue at %i px", async width => {
   const page = await browser.newPage({ viewport: { width, height: 844 }, colorScheme: width === 390 ? "light" : "dark" });
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   try {
-    await serveDashboard(page, false, errors, releaseGraph);
+    await serveDashboard(page, "graph", errors, releaseGraph);
     await page.goto("https://skill-sync.test/#workflows");
     const canvas = page.locator("#workflows .canvas");
     const flow = canvas.locator(".stage > .flow");
     await flow.waitFor();
-    const shapes = await checkJunctions(flow, workflowDiagram(releaseGraph));
-    expect(shapes.find(shape => shape.decision && shape.stem[0] === "node:step-3")?.wrapped).toBe(true);
-    expect(await flow.locator(".decision .question").allTextContents()).toEqual(questions.map(({ name }) => name + "?"));
-    expect(await flow.locator(".guard").allTextContents()).toEqual(questions.flatMap(({ answers }) => answers));
+    await checkJunctions(flow, workflowDiagram(releaseGraph));
+    expect(await flow.locator('[data-edge="edge-0"] .guard').innerText()).toBe("On started");
+    expect(await flow.locator(".outcome").allTextContents()).toEqual(questions.flatMap(({ answers }) => answers));
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
-    if (width === 1280) {
-      await canvas.evaluate(el => el.scrollIntoView({ block: "center" }));
-      for (const [index, { answers }] of questions.entries()) {
-        await centerInCanvas({ canvas, target: flow.locator('[data-key="decision:step-' + index + '"]') });
+    await canvas.evaluate(el => el.scrollIntoView({ block: "center" }));
+    for (const [index, { name, answers }] of questions.entries()) {
+      const task = flow.locator('.activity[data-step="step-' + index + '"]');
+      expect(await task.locator(".name").innerText()).toBe(name);
+      const layout = await task.evaluate(card => {
+        const bounds = card.getBoundingClientRect();
+        const outcomes = card.querySelector(".outcomes")!.getBoundingClientRect();
+        const title = document.createRange();
+        title.selectNodeContents(card.querySelector(".name")!);
+        const rows = Array.from(title.getClientRects());
+        return {
+          wrapped: rows.length > 1,
+          fits: rows.length > 0 && rows.every(row => row.left > bounds.left && row.right < bounds.right
+            && row.top > bounds.top && row.bottom < outcomes.top),
+        };
+      });
+      expect(layout.fits).toBe(true);
+      if (index === 3) expect(layout.wrapped).toBe(true);
+      expect(await task.locator(".outcome").allTextContents()).toEqual(answers);
+      if (width === 1280) {
+        await centerInCanvas({ canvas, target: task });
         await page.mouse.move(1, 1);
         const label = index === 3 ? "wrapped" : answers.length;
-        await canvas.screenshot({ path: "dist/decision-" + label + ".png" });
+        await canvas.screenshot({ path: "dist/outcomes-" + label + ".png" });
       }
     }
     expect(errors).toEqual([]);
@@ -292,16 +368,66 @@ test.each([390, 1280])("each decision answer has its own arrow at %i px", async 
   }
 });
 
-test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, width, measured }) => {
+async function checkModels({ root, canvas, flow, phone }: { root: Locator; canvas: Locator; flow: Locator; phone: boolean }) {
+  const panels = root.locator(".canvas + .model-panels");
+  const groups = panels.locator("#model-groups .model-group");
+  expect(await panels.locator("h2").allTextContents()).toEqual(["Model groups", "Step assignments"]);
+  expect(await groups.locator("h3").allTextContents()).toEqual(["Drafting", "Screening"]);
+  const choices = groups.locator(".model-choice");
+  expect(await choices.locator(".model-rank").allTextContents()).toEqual(["1", "2", "1"]);
+  expect(await choices.locator(".model-name").allTextContents()).toEqual(["claude-opus-5-5", "claude-opus-5-5", "Jev"]);
+  expect(await choices.locator(".model-connector").allTextContents()).toEqual(["Personal", "Studio", "Review team"]);
+  expect(await groups.locator('.model-choice[aria-current="true"] .model-connector').allTextContents()).toEqual(["Studio", "Review team"]);
+  expect(await choices.locator(".model-allowance").allTextContents()).toEqual([
+    "5h · 0% remaining", "5h · 62.5% remaining\n7d · Unavailable", "Subscription windows unsupported",
+  ]);
+  const steps = panels.locator("#step-assignments .step-assignment");
+  expect(await steps.locator(".step-name").allTextContents()).toEqual(["Review", "Reply"]);
+  expect(await steps.locator(".step-kind").allTextContents()).toEqual(["Decision", "Agentic"]);
+  expect(await steps.locator(".assigned-group").allTextContents()).toEqual(["Screening", "Drafting"]);
+  expect(await steps.locator(".model-name").allTextContents()).toEqual(["Jev", "claude-opus-5-5"]);
+  expect(await steps.locator(".model-connector").allTextContents()).toEqual(["Review team", "Studio"]);
+  expect(await panels.locator("button, input, select, textarea, a[href], [contenteditable=true]").count()).toBe(0);
+  expect(await panels.evaluate(panel => Array.from(panel.querySelectorAll<HTMLElement>("*")).every(el => el.tabIndex < 0))).toBe(true);
+  expect(await panels.locator("h2, h3, .model-choice, .step-assignment").evaluateAll(items => items.every(item => {
+    const box = item.getBoundingClientRect();
+    const style = getComputedStyle(item);
+    return box.left >= 0 && box.right <= innerWidth && box.height > 0 && item.scrollWidth <= item.clientWidth + 1
+      && style.visibility === "visible" && parseFloat(style.fontSize) >= 12;
+  }))).toBe(true);
+
+  const models = flow.locator('.activity[data-step="step-2"] > .badges > button.model');
+  expect(await models.count()).toBe(2);
+  const active = models.nth(1);
+  expect(await active.getAttribute("data-active")).toBe("true");
+  expect(await models.first().getAttribute("data-active")).toBeNull();
+  expect(await models.first().getAttribute("aria-label")).toContain("5h · 0% remaining");
+  await centerInCanvas({ canvas, target: active });
+  if (phone) await active.tap();
+  else await active.hover();
+  const hint = root.getByRole("tooltip");
+  await hint.waitFor();
+  for (const text of ["claude-opus-5-5", "Studio", "Drafting · 2 of 2", "Active for new tasks", "5h · 62.5% remaining", "7d · Unavailable"]) {
+    expect(await hint.textContent()).toContain(text);
+  }
+  if (phone) await active.tap();
+  else await root.page().mouse.move(1, 1);
+  await hint.waitFor({ state: "hidden" });
+}
+
+test.each(cases)("$tab at $width px in $colorScheme with $version data", async ({ tab, width, colorScheme, version }) => {
+  const measured = version !== "graph";
+  const grouped = version === "grouped";
   const phone = width === 390;
   const page = await browser.newPage({
-    viewport: { width, height: 844 }, isMobile: phone, hasTouch: phone, colorScheme: phone ? "light" : "dark",
+    viewport: { width, height: 844 }, isMobile: phone, hasTouch: phone, colorScheme,
   });
+
   page.setDefaultTimeout(8_000);
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   try {
-    await serveDashboard(page, measured, errors);
+    await serveDashboard(page, version, errors);
     await page.goto("https://skill-sync.test/#" + tab);
     const root = page.locator("#" + tab);
     if (tab === "refinement") await root.locator('[data-section="Steps"]').evaluate(el => el.scrollIntoView());
@@ -331,7 +457,7 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     const capture = async (view: "in-progress" | "finished") => {
       await centerInCanvas({ canvas, target: view === "in-progress" ? review : flow.locator('[data-step="step-4"]') });
       await page.mouse.move(1, 1);
-      await root.locator(".editor:has(.canvas)").screenshot({ path: "dist/" + tab + "-" + view + ".png" });
+      await root.locator(".editor:has(.canvas)").screenshot({ path: "dist/" + tab + "-" + colorScheme + "-" + view + ".png" });
       await canvas.evaluate(el => el.scrollIntoView({ block: "center" }));
     };
     if (measured) await waiting.waitFor();
@@ -341,13 +467,23 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     expect(Math.abs(initial.entry)).toBeLessThan(1);
     expect(initial.overflow).toBe("clip");
     expect(initial.scroll).toEqual({ x: 0, y: 0 });
+    expect(await root.locator(".editor:has(.canvas)").evaluate(el => el.classList.contains("light"))).toBe(colorScheme === "light");
+    expect(await flow.locator('[data-edge="edge-0"] .guard').innerText()).toBe(grouped ? "Hourly check" : "timer");
     await checkJunctions(flow);
-    const paths = await flow.locator(wireSelector).evaluateAll(wires => wires.map(wire => wire.getAttribute("d") ?? ""));
-    expect(paths.some(path => path.includes("A"))).toBeTrue();
-    expect(paths.some(path => path.indexOf("M", 1) > 0)).toBeTrue();
+    await checkCrossings(flow, 1);
     expect(await root.locator("#key .crossing-icon path").count()).toBeGreaterThan(0);
     expect(await root.locator("#key .merge-icon > svg > polygon").count()).toBeGreaterThan(0);
-    expect(await root.locator("#key .route-icon > svg > polygon").count()).toBeGreaterThan(0);
+    expect(await root.locator("#key .outcome > svg").count()).toBeGreaterThan(0);
+    const recenter = root.getByRole("button", { name: "Recenter", exact: true });
+    if (grouped) {
+      expect(await review.locator(".question").innerText()).toBe("Is a reply needed?");
+      await checkModels({ root, canvas, flow, phone });
+      await recenter.click();
+      await canvas.evaluate(el => el.scrollIntoView({ block: "center" }));
+      expect(await viewport(canvas)).toEqual(initial);
+    } else {
+      expect(await root.locator("#model-groups, #step-assignments").count()).toBe(0);
+    }
     if (measured) {
       expect(await current.innerText()).toBe("In progress");
       expect(await finished.innerText()).toBe("Finished");
@@ -376,17 +512,21 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     expect(await flow.locator(wireSelector + '.traced[data-from="merge:end"][data-to="node:end"]').count()).toBe(1);
     expect(await flow.locator(wireSelector + '.traced[data-to="merge:end"]').getAttribute("data-from")).toBe("line:edge-8");
     expect(await flow.locator(".traced.merge").count()).toBe(1);
-    if (measured && !phone) await capture("in-progress");
+    if (grouped && !phone) await capture("in-progress");
     await centerInCanvas({ canvas, target: edge });
     await edge.hover();
-    // Both halves of the edge plus the decision and merge stems, without neighbouring branches.
+    // Both halves of the edge and the merge stem, without neighbouring outcomes.
     const traced = () => flow.locator(wireSelector + ".traced").evaluateAll(lines => lines.map(line => line.getAttribute("data-from")).sort());
-    const route = ["decision:step-0", "line:edge-1", "merge:step-1", "node:step-0"];
+    const route = ["line:edge-1", "merge:step-1", "node:step-0"];
     expect(await traced()).toEqual(route);
-    expect(await flow.locator(".traced .diamond").count()).toBe(1);
+    expect(await flow.locator(".outcome.traced").allTextContents()).toEqual(["needs review"]);
+    await centerInCanvas({ canvas, target: flow.locator('[data-outcome="edge-1"]') });
+    await flow.locator('[data-outcome="edge-1"]').hover();
+    expect(await traced()).toEqual(route);
+    await centerInCanvas({ canvas, target: edge });
     await page.mouse.move(1, 1);
     expect(await flow.locator(".traced").count()).toBe(0);
-    const wire = await flow.locator(wireSelector + '[data-to="line:edge-1"]').evaluate((line: SVGGeometryElement) => {
+    const wire = await flow.locator(wireSelector + '[data-from="node:step-0"][data-to="line:edge-1"]').evaluate((line: SVGGeometryElement) => {
       const point = line.getPointAtLength(line.getTotalLength() - 7).matrixTransform(line.getScreenCTM()!);
       return { x: point.x, y: point.y };
     });
@@ -414,6 +554,7 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
     await reset.filter({ hasText: phone ? "150%" : "135%" }).waitFor();
     const zoom = await reset.innerText();
     const zoomed = await viewport(canvas);
+    await checkCrossings(flow, zoomed.width / initial.width);
     expect(Math.round(zoomed.width / initial.width * 100) + "%").toBe(zoom);
     const input = await page.evaluateHandle(() => {
       const events: string[] = [];
@@ -467,7 +608,9 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
       expect(Math.abs(refreshed.x - offset.x)).toBeLessThan(1);
       expect(Math.abs(refreshed.y - offset.y)).toBeLessThan(1);
       expect(refreshed.scroll).toEqual(initial.scroll);
-      await reset.click();
+      await recenter.click();
+      expect(await reset.innerText()).toBe("100%");
+      expect(Math.abs((await viewport(canvas)).entry)).toBeLessThan(1);
       await finished.click();
       await edge.locator(".wait").waitFor();
       expect(await finished.getAttribute("aria-pressed")).toBe("true");
@@ -475,20 +618,29 @@ test.each(cases)("$tab at $width px with activity=$measured", async ({ tab, widt
       expect(await summary.innerText()).toContain("3 finished");
       expect(await summary.innerText()).toContain("p90: 5s");
       expect(await root.locator(".workflow-count, .stage button.running, .stage button.queued").count()).toBe(0);
-      expect(await review.locator(".step-count").innerText()).toBe("2 · 66.7%");
+      const visits = review.locator(".step-count.finished > .visits");
+      expect(await visits.innerText()).toBe("2 ran · 66.7%");
       expect(await edge.innerText()).toContain("2 · 66.7%");
       expect(await flow.locator(".terminal .count").innerText()).toBe("3 · 100%");
       expect(await edge.locator(".wait").innerText()).toBe("p90: 2s");
       await checkJunctions(flow);
       for (const badge of await checkBadges(flow)) expect(badge.label).toBe("p90: 5s");
-      if (!phone) {
+      if (grouped && !phone) {
         await canvas.evaluate(el => el.scrollIntoView({ block: "center" }));
         await capture("finished");
       }
+      expect(await root.locator("[data-stat]").allTextContents()).toEqual(["Average", "p50", "p90", "p99"]);
+      await root.locator('[data-stat="average"]').click();
+      const average = grouped ? "Average: 2.4s" : "Average: Unavailable";
+      await review.locator(".step-count.finished > .step-metric").filter({ hasText: average }).waitFor();
+      expect(await summary.innerText()).toContain(average);
+      expect(await visits.innerText()).toBe("2 ran · 66.7%");
+      if (grouped) expect(await root.locator("#step-assignments .model-connector").allTextContents()).toEqual(["Review team", "Studio"]);
+      await root.locator('[data-stat="p90"]').click();
       await root.locator('[data-hours="1"]').click();
       await edge.locator(".wait").filter({ hasText: "Not measured" }).waitFor();
       expect(await summary.innerText()).toContain("1 finished");
-      expect(await review.locator(".step-count").innerText()).toBe("1 · 100%");
+      expect(await visits.innerText()).toBe("1 ran · 100%");
       expect(await edge.innerText()).toContain("1 · 100%");
       expect(await flow.locator('[data-edge="edge-3"]').innerText()).toContain("0 · 0%");
       expect(await flow.locator(".terminal .count").innerText()).toBe("1 · 100%");

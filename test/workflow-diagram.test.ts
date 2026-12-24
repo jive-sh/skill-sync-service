@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { workflowDiagram } from "../src/client/workflow-diagram";
 import { decodeActivity } from "../src/workflow-activity";
 import { Option } from "effect";
-import { activity } from "./activity-fixture";
+import { activity, groupedActivity, modelReadings } from "./activity-fixture";
 
 test("a legacy diagram keeps distinct triggers, retries, branches, child links, failures and labels", () => {
   const label = '<img src=x onerror="alert(1)"> & 🦊';
@@ -47,6 +47,67 @@ test("all three windows round trip and percentage measurements require a subscri
   const unsafe = JSON.parse(JSON.stringify(activity));
   delete unsafe.runtime.workflow.windows["24"].usage[1].subscription;
   expect(Option.isNone(decodeActivity(unsafe))).toBeTrue();
+});
+
+test("group assignments, observed averages and public model readings survive the wire", () => {
+  const { workflow, runtime } = groupedActivity;
+  const writing = modelReadings.writing;
+  for (const snapshot of [
+    groupedActivity,
+    { workflow, runtime: activity.runtime },
+    { workflow, runtime: { ...runtime, modelGroups: { writing: { active: null, choices: [
+      { ...writing.choices[0], windows: null }, { icon: "", name: writing.choices[1].name },
+    ] } } } },
+    { workflow: { ...workflow, steps: [
+      { ...workflow.steps[0], models: [{ ...modelReadings.screening.choices[0], kind: "classification" }] },
+      { ...workflow.steps[1], models: writing.choices },
+    ] }, runtime },
+  ]) expect(Option.getOrThrow(decodeActivity(JSON.parse(JSON.stringify(snapshot))))).toEqual(snapshot);
+});
+
+test("averages are optional, finite and nonnegative, including account measurements", () => {
+  const { workflow, runtime } = groupedActivity;
+  const day = runtime.workflow.windows[24];
+  for (const average of [0, 0.25, null, -1, Infinity, NaN, "0"]) {
+    for (const reading of [
+      { ...day, time: { ...day.time, average } },
+      { ...day, usage: day.usage.map(row => ({ ...row, stats: { ...row.stats, average } })) },
+    ]) {
+      const snapshot = { workflow, runtime: { ...runtime, workflow: {
+        ...runtime.workflow, windows: { ...runtime.workflow.windows, 24: reading },
+      } } };
+      const decoded = decodeActivity(snapshot);
+      if (average === 0 || average === 0.25) expect(Option.getOrThrow(decoded)).toEqual(snapshot);
+      else expect(Option.isNone(decoded)).toBeTrue();
+    }
+  }
+});
+
+test("a model reading belongs to its declared group, kind, connector and priority slot", () => {
+  const { workflow, runtime } = groupedActivity;
+  const { writing } = modelReadings;
+  const [first, second] = writing.choices;
+  const reading = (group: object) => ({ workflow, runtime: { ...runtime, modelGroups: { writing: group } } });
+  const choice = (fields: object) => reading({ ...writing, choices: [{ ...first, ...fields }, second] });
+  for (const invalid of [
+    { workflow, runtime: { ...runtime, modelGroups: { unknown: writing } } },
+    { workflow: { ...workflow, modelGroups: { ...workflow.modelGroups, constructor: workflow.modelGroups.writing } }, runtime },
+    ...["missing", "writing"].map(modelGroup => ({
+      workflow: { ...workflow, steps: [{ ...workflow.steps[0], modelGroup }, workflow.steps[1]] }, runtime,
+    })),
+    { workflow: { ...workflow, steps: [{ ...activity.workflow.steps[0], modelGroup: "writing" }] }, runtime },
+    { workflow: { ...workflow, modelGroups: { ...workflow.modelGroups, writing: {
+      ...workflow.modelGroups.writing, choices: [second, first],
+    } } }, runtime },
+    ...[-1, 2, 0.5, "1", undefined].map(active => reading({ ...writing, active })),
+    reading({ active: 0, choices: [first] }),
+    reading({ active: 1, choices: [first, { name: second.name, icon: "" }] }),
+    choice({ name: "different" }), choice({ resource: "private" }), choice({ token: "private" }),
+    choice({ connector: undefined }), choice({ icon: "/private/account" }),
+    choice({ connector: "/Users/private" }), choice({ connector: "user@example.test" }),
+    choice({ windows: [{ window: "5h", remainingPercent: 0, account: "private" }] }),
+    ...[-1, 101, Infinity, "0", undefined].map(remainingPercent => choice({ windows: [{ window: "5h", remainingPercent }] })),
+  ]) expect(Option.isNone(decodeActivity(invalid))).toBeTrue();
 });
 
 test("a finished visit count can be omitted, unavailable or zero and must be a nonnegative integer when measured", () => {

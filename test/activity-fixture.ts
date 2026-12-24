@@ -33,3 +33,42 @@ export const activity = {
   },
   runtime: { asOf: 1700000001000, workflow: measurements, steps: { Find: find }, edges: {} },
 } as const satisfies Activity;
+
+const writer = { icon: "anthropic", name: "claude-opus-5-5" };
+const classifier = { icon: "typesafe", name: "Jev" };
+export const modelGroups = {
+  writing: { kind: "agent", title: "Drafting", choices: [writer, writer] },
+  screening: { kind: "decision", title: "Screening", choices: [classifier] },
+} as const;
+export const modelReadings = {
+  writing: { active: 1, choices: [
+    { ...writer, connector: "Personal", windows: [{ window: "5h", remainingPercent: 0 }] },
+    { ...writer, connector: "Studio", windows: [
+      { window: "5h", remainingPercent: 62.5 }, { window: "7d", remainingPercent: null },
+    ] },
+  ] },
+  screening: { active: 0, choices: [{ ...classifier, connector: "Review team", windows: [] }] },
+} as const;
+
+export const groupedActivity = {
+  workflow: {
+    ...activity.workflow, modelGroups,
+    steps: [
+      { ...activity.workflow.steps[0], kind: "decision", modelGroup: "screening",
+        models: [{ ...classifier, kind: "classification" }] },
+      { id: "Draft", title: "Draft", description: "", kind: "agent", modelGroup: "writing", models: modelGroups.writing.choices },
+    ],
+    edges: [
+      { ...activity.workflow.edges[0], guard: "Hourly check" },
+      { id: "next", from: "Find", to: "Draft", guard: "Reply needed" },
+      { id: "last", from: "Draft", to: "end", guard: "Sent" },
+    ],
+  },
+  runtime: {
+    ...activity.runtime, modelGroups: modelReadings,
+    workflow: { ...measurements, windows: { ...measurements.windows, 24: {
+      ...reading, time: { ...stats, average: 2375 },
+      usage: reading.usage.map(row => ({ ...row, stats: { ...row.stats, average: row.stats.total / 2 } })),
+    } } },
+  },
+} as const satisfies Activity;
