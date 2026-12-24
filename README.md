@@ -34,11 +34,17 @@ Open [Workflows](https://skill-sync.jive.sh/#workflows) and choose a computer an
 Drag in any direction to pan. Scroll or pinch to zoom. Select the zoom percentage to return to the start.
 
 Hover over an arrow to trace its path. A small semicircle on a vertical line marks a crossing where
-the paths stay separate. When paths lead to the same step or end state, each arrow meets a separate
-peak on the merge. A task takes one path through the merge.
+the paths stay separate. A decision has one point at the top and one arrow from the bottom for each
+answer. At a merge, each incoming arrow meets a separate peak and a single arrow leads to the next
+step or end state. A task takes one path through the merge.
 
-If the computer reports activity, select a waiting count to see the tasks. The badge on each step’s
-lower-right corner shows the selected metric.
+If the computer reports activity, the diagram opens in **In progress**. Select a waiting or running
+count to see the current tasks.
+
+Select **Finished** and choose a time period. Each step, queue and end state shows how many of the tasks
+that finished in that period reached it and what percentage of the total they represent. A task that
+retries a step counts once there. Choose a metric and statistic to see the result on each step’s
+lower-right corner. **Unavailable** means the computer didn’t report enough history.
 
 ## Connect an MCP client
 

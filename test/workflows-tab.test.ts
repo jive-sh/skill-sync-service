@@ -145,6 +145,9 @@ test("the tab loads only the chosen workflow and refreshes on demand, with an un
   expect(diagram()?.querySelectorAll(".key-toggle:not([hidden])")).toHaveLength(0);
   await until(() => !!diagram()?.querySelector('[data-operation="action"]'));
   expect(diagram()?.textContent).toContain("reopen");
+  expect(diagram()?.querySelector('[data-mode="now"]')?.getAttribute("aria-pressed")).toBe("true");
+  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("0 running");
+  diagram()?.querySelector<HTMLButtonElement>('[data-mode="arrivals"]')!.click();
   expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("p90: 5s");
   diagram()?.querySelector<HTMLButtonElement>('[data-stat="p99"]')!.click();
   expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("p99: 5.5s");
@@ -156,9 +159,10 @@ test("the tab loads only the chosen workflow and refreshes on demand, with an un
   expect(summary).toContain("Max · 5 h");
   expect(summary).toContain("p99: $0.20");
   expect(summary).toContain("p99: 2%");
+  diagram()?.querySelector<HTMLButtonElement>('[data-mode="now"]')!.click();
   expect(requests).toHaveLength(2);
   expect(diagram()?.textContent).not.toContain("Task 37");
-  await until(() => !!diagram()?.querySelector(".flow:not(.measuring) .queued:not(:disabled)"));
+  await until(() => !diagram()?.querySelector(".measuring") && !!diagram()?.querySelector(".stage .queued:not(:disabled)"));
   const openTasks = () => {
     diagram()?.querySelector<HTMLButtonElement>(".queued:not(:disabled)")!.click();
     const dialog = diagram()!.querySelector<HTMLDialogElement>("dialog[open]")!;
@@ -223,9 +227,12 @@ test("Skill refinement shows the shared activity diagram with the SQLite dashboa
     expect(requests[1]!.url.searchParams.get("workflow")).toBe("Watch");
     requests[1]!.reply(Response.json(activity));
     const editor = () => [...host.querySelectorAll("div")].find(element => element.shadowRoot)?.shadowRoot;
-    await until(() => !!editor()?.querySelector(".workflow-summary")?.textContent?.includes("p90: 5s"));
+    await until(() => !!editor()?.querySelector(".workflow-summary")?.textContent?.includes("1 waiting"));
+    editor()?.querySelector<HTMLButtonElement>('[data-mode="arrivals"]')!.click();
+    expect(editor()?.querySelector(".workflow-summary")?.textContent).toContain("p90: 5s");
+    editor()?.querySelector<HTMLButtonElement>('[data-mode="now"]')!.click();
     expect(editor()?.querySelector(".key-toggle:not([hidden])")).not.toBeNull();
-    await until(() => !!editor()?.querySelector(".flow:not(.measuring) .queued:not(:disabled)"));
+    await until(() => !editor()?.querySelector(".measuring") && !!editor()?.querySelector(".stage .queued:not(:disabled)"));
     const zoom = () => editor()?.querySelector('[aria-label="Reset zoom"]')?.textContent;
     editor()?.querySelector<HTMLButtonElement>('[aria-label="Zoom out"]')!.click();
     expect(zoom()).toBe("80%");

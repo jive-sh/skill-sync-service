@@ -10,8 +10,16 @@ const reading = {
   ],
 } as const;
 const measurements = {
-  queued: [{ id: "37", title: "Task 37", since: 1700000000000 }], running: null,
-  windows: { 1: reading, 24: reading, 168: reading },
+  queued: [{ id: "37", title: "Task 37", since: 1700000000000 }], running: [],
+  windows: { 1: { ...reading, completed: 1 }, 24: reading, 168: reading },
+};
+const find = {
+  ...measurements,
+  windows: {
+    1: { ...measurements.windows[1], finishedThrough: 1 },
+    24: { ...reading, finishedThrough: 3 },
+    168: { ...reading, finishedThrough: null },
+  },
 };
 
 export const activity = {
@@ -23,5 +31,5 @@ export const activity = {
     edges: [{ id: "first", from: "start", to: "Find" }, { id: "last", from: "Find", to: "end" }],
     ends: [{ id: "end", title: "End" }],
   },
-  runtime: { asOf: 1700000001000, workflow: measurements, steps: { Find: measurements }, edges: {} },
+  runtime: { asOf: 1700000001000, workflow: measurements, steps: { Find: find }, edges: {} },
 } as const satisfies Activity;

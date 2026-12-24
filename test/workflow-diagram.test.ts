@@ -49,6 +49,21 @@ test("all three windows round trip and percentage measurements require a subscri
   expect(Option.isNone(decodeActivity(unsafe))).toBeTrue();
 });
 
+test("a finished visit count can be omitted, unavailable or zero and must be a nonnegative integer when measured", () => {
+  const snapshot = JSON.parse(JSON.stringify(activity));
+  const window = snapshot.runtime.steps.Find.windows["24"];
+  for (const valid of [null, 0, 2]) {
+    window.finishedThrough = valid;
+    expect(Option.getOrThrow(decodeActivity(snapshot))).toEqual(snapshot);
+  }
+  delete window.finishedThrough;
+  expect(Option.getOrThrow(decodeActivity(snapshot))).toEqual(snapshot);
+  for (const invalid of [-1, 1.5, "1"]) {
+    window.finishedThrough = invalid;
+    expect(Option.isNone(decodeActivity(snapshot))).toBeTrue();
+  }
+});
+
 test("the renderer receives only valid endpoints and measurements for declared nodes", () => {
   const { workflow, runtime } = activity;
   for (const input of [

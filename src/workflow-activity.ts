@@ -39,6 +39,7 @@ const stats = Schema.Struct({ total: value, p50: value, p90: value, p99: value }
 const account = { provider: name, model: name, stats };
 const window = Schema.Struct({
   count: Schema.NullOr(count), completed: Schema.NullOr(count),
+  finishedThrough: Schema.optionalKey(Schema.NullOr(count)),
   time: Schema.NullOr(stats), wait: Schema.NullOr(stats), cpu: Schema.NullOr(stats),
   usage: Schema.NullOr(Schema.Array(Schema.Union([
     Schema.Struct({ ...account, unit: Schema.Literal("usd") }),
