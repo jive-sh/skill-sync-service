@@ -137,13 +137,17 @@ test("the Skill refinement tab heads each computer with its ID, or No ID, and ne
     },
   }));
   mock.module("@jive-sh/workflow-platform/dashboard/dashboard.css", () => ({}));
+  const reason = "no configured account is bound to a writer: claude .claude claude-opus-4 (model not offered by any step)";
   deliver({ type: "refinement", machineKey: NAMED, reportedAt: 0,
-    refinement: { state: "running", data: { view: { workflows: [] }, figures: {} } } });
+    refinement: { state: "running", data: { view: { workflows: [] }, figures: {}, draftingNotRunning: reason } } });
   await import("../src/client/refinement.tsx");
   await settle();
   const tab = document.getElementById("refinement")!;
   const headings = [...tab.querySelectorAll("strong")].map((heading) => heading.textContent);
   expect(headings.sort()).toEqual(["No ID", "panda"]);
+  // A running workflow whose computer has no bound writer still draws its diagram, and says why nothing drafts there.
+  expect(tab.textContent).toContain(`Local drafting is not running: ${reason}`);
+  expect(tab.textContent!.match(/Local drafting is not running/g)).toHaveLength(1);
   expectNoKey(tab.innerHTML);
   // Its figures are asked for by the computer's ID, never its key.
   expect(new Set(figuresUrls)).toEqual(new Set(["/dashboard/refinement-figures?machine=panda&workflow=pr-watch"]));

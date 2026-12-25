@@ -112,6 +112,11 @@ function Computer({ report, machine, id, source }: { readonly report: MachineRef
   }
   // The daemon sends exactly what the platform's view and runs give (`startSkillRefinement`); the wire carries it as an object.
   const data = report.refinement.data as unknown as WorkflowsPageData;
+  // skill-sync 0.45.2 and later: the workflow still admits work here, but no configured account can draft.
+  const { draftingNotRunning } = report.refinement.data as { readonly draftingNotRunning?: unknown };
+  const header = typeof draftingNotRunning === "string"
+    ? <>{heading}<p className="empty">Local drafting is not running: {draftingNotRunning.slice(0, 500)}</p></>
+    : heading;
   return (
     <section className={`card machine${online ? " online" : ""}`}>
       <WorkflowsDashboard
@@ -122,7 +127,7 @@ function Computer({ report, machine, id, source }: { readonly report: MachineRef
         hrefOf={() => "#refinement"}
         // A computer with no ID has no figures to ask for: the service finds a computer's figures by its ID.
         figuresUrl={(workflow) => `/dashboard/refinement-figures?${new URLSearchParams({ machine: id ?? "", workflow })}`}
-        header={heading}
+        header={header}
         renderSteps={(graph, box) => <RefinementSteps graph={graph} box={box} machine={online && id ? id : undefined} />}
         sourceHref={(link) => `${SOURCE_ROOT}${link.path}#L${link.line}`}
         setLimit={online ? (change) => source.setLimit(report.machineKey, change) : undefined}
