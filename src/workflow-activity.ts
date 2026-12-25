@@ -11,16 +11,20 @@ const displayLabel = name.check(Schema.makeFilter(text => !!text.trim() && !/[\\
 const allowance = Schema.Struct({
   window: displayLabel,
   remainingPercent: Schema.NullOr(value.check(Schema.isLessThanOrEqualTo(100))),
+  resetsAt: Schema.optionalKey(value),
 });
+// The ID is a position in this report. It only says which choices share a subscription.
+const subscription = Schema.Struct({ id: count, plan: Schema.optionalKey(displayLabel) });
 const modelFields = {
   icon: Schema.Union([Schema.Literal(""), displayLabel]), name: displayLabel,
   connector: Schema.optionalKey(displayLabel),
   windows: Schema.optionalKey(Schema.NullOr(Schema.Array(allowance))),
+  subscription: Schema.optionalKey(subscription),
 };
-const boundWindows = Schema.makeFilter(({ windows, connector }: Schema.Struct<typeof modelFields>["Type"]) =>
-  !windows?.length || connector !== undefined);
-const model = Schema.Struct(modelFields).check(boundWindows);
-const classifier = Schema.Struct({ ...modelFields, kind: Schema.Literal("classification") }).check(boundWindows);
+const boundReading = Schema.makeFilter(({ windows, subscription, connector }: Schema.Struct<typeof modelFields>["Type"]) =>
+  (!windows?.length && !subscription) || connector !== undefined);
+const model = Schema.Struct(modelFields).check(boundReading);
+const classifier = Schema.Struct({ ...modelFields, kind: Schema.Literal("classification") }).check(boundReading);
 const choices = Schema.Array(model).check(Schema.isNonEmpty());
 const group = Schema.Struct({
   kind: Schema.Literals(["agent", "decision"]), title: Schema.optionalKey(name), choices,

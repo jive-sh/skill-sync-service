@@ -55,6 +55,10 @@ test("group assignments, observed averages and public model readings survive the
   for (const snapshot of [
     groupedActivity,
     { workflow, runtime: activity.runtime },
+    { workflow, runtime: { ...runtime, modelGroups: { writing: { active: 0, choices: [
+      { ...writing.choices[0], subscription: { id: 0, plan: "Claude Max" }, windows: [{ window: "5h", remainingPercent: 28, resetsAt: 1_800_000_000_000 }] },
+      { ...writing.choices[1], subscription: { id: 1 } },
+    ] } } } },
     { workflow, runtime: { ...runtime, modelGroups: { writing: { active: null, choices: [
       { ...writing.choices[0], windows: null }, { icon: "", name: writing.choices[1].name },
     ] } } } },
@@ -106,6 +110,10 @@ test("a model reading belongs to its declared group, kind, connector and priorit
     choice({ connector: undefined }), choice({ icon: "/private/account" }),
     choice({ connector: "/Users/private" }), choice({ connector: "user@example.test" }),
     choice({ windows: [{ window: "5h", remainingPercent: 0, account: "private" }] }),
+    ...[-1, Infinity, "0", null].map(resetsAt => choice({ windows: [{ window: "5h", remainingPercent: 0, resetsAt }] })),
+    ...[{ id: "private" }, { id: -1 }, { plan: "Claude Max" }, { id: 0, plan: "user@example.test" }, { id: 0, email: "private" }]
+      .map(subscription => choice({ subscription })),
+    reading({ active: 0, choices: [first, { name: second.name, icon: "", subscription: { id: 1 } }] }),
     ...[-1, 101, Infinity, "0", undefined].map(remainingPercent => choice({ windows: [{ window: "5h", remainingPercent }] })),
   ]) expect(Option.isNone(decodeActivity(invalid))).toBeTrue();
 });
