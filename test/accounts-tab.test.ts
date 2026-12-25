@@ -85,9 +85,16 @@ async function openAccounts(input: { readonly width: number; readonly colorSchem
 
 /** Each row of the table as read on screen: its kind, its cells' text, and where its text starts and ends. */
 const readRows = (page: Page) => page.$$eval("#accounts tbody tr", (rows) => rows.map((row) => {
-  const range = document.createRange();
-  range.selectNodeContents(row);
-  const box = range.getBoundingClientRect();
+  // Only the text's own boxes: a range over the whole row would measure its cells, which touch the next row's.
+  const texts = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  const boxes: DOMRect[] = [];
+  for (let node = texts.nextNode(); node !== null; node = texts.nextNode()) {
+    if (node.textContent!.trim() === "") continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    boxes.push(range.getBoundingClientRect());
+  }
+  const box = { top: Math.min(...boxes.map((rect) => rect.top)), bottom: Math.max(...boxes.map((rect) => rect.bottom)) };
   const first = row.querySelector("td")!;
   return {
     kind: row.classList.contains("provider") ? "provider" : row.classList.contains("account") ? "account" : "computer",
