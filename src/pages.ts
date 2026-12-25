@@ -207,10 +207,8 @@ export const dashboardPage = (version: string): Response => new Response(
  table.usage th,table.usage td{padding:.4rem .7rem;border-bottom:1px solid var(--line);vertical-align:top}
  table.usage tr:last-child td{border-bottom:none}
  table.usage tr.machine-use td{border-bottom:none;padding-top:.1rem;padding-bottom:.1rem;font-size:.875rem}
- table.usage tr.machine-use.last td{padding-bottom:.9rem}
  table.usage tr.provider td{font-weight:600;padding-top:.7rem;border-bottom:none}
- table.usage tr.account td{border-bottom:none;border-top:1px solid var(--line);padding-top:.9rem}
- table.usage tr.provider+tr.account td{border-top:none;padding-top:.4rem}
+ table.usage tr.account td{border-bottom:none}
  table.usage tr.account td:first-child{padding-left:1.6rem}
  table.usage tr.machine-use td:first-child{padding-left:3rem}
  table.usage tbody{border-bottom:1px solid var(--line)} table.usage tbody:last-child{border-bottom:none}
