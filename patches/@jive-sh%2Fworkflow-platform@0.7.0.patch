@@ -1,7 +1,11 @@
 diff --git a/src/dashboard/dashboard.css b/src/dashboard/dashboard.css
+index 0dc8c05f32a6196856b4d0ed95b905d0a3455e7e..d0033d09f6e6af70f6c2a8dac05958c51d88b824 100644
 --- a/src/dashboard/dashboard.css
 +++ b/src/dashboard/dashboard.css
-@@ -116,21 +115,0 @@
+@@ -113,27 +113,6 @@
+ .wp-limit button { min-width: 30px; min-height: 30px; }
+ @media (max-width: 620px), (pointer: coarse) { .wp-page button, .wp-page .wp-limit button { min-width: 44px; min-height: 44px; } }
+ 
 -/* A workflow's steps: laid out by ELK, its boxes placed where it says, scrolled sideways inside its own box where it is wider than the page. */
 -.wp-dag-wrap { margin: 6px 0 14px; }
 -.wp-dag-scroll { overflow-x: auto; overflow-y: hidden; max-width: 100%; border: 1px solid var(--wp-line); border-radius: 6px; cursor: grab; }
@@ -23,30 +27,235 @@ diff --git a/src/dashboard/dashboard.css b/src/dashboard/dashboard.css
 -/* The run's start and end: small dashed boxes, so no step is read as one. */
 -.wp-node-end { width: 96px; padding: 4px 6px; border-style: dashed; color: var(--wp-dim); font-size: 11px; text-align: center; }
 -.wp-node .wp-line { margin: 4px 0 0; font-size: 11.5px; }
-@@ -146 +124,0 @@
+ /* A step's description, whole and wrapped: Alex audits what each step does from it, on a phone too. */
+ .wp-node-what { margin: 4px 0 2px; font-size: 11.5px; line-height: 1.35; color: var(--wp-fg); overflow-wrap: anywhere; }
+ .wp-section { margin: 14px 0 0; }
+@@ -143,6 +122,5 @@ a.wp-node-name { text-decoration: underline; }
+ .wp-times-words { margin: 0 0 2px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+ .wp-times svg { display: block; overflow: visible; }
+ .wp-times-axis { font-size: 10.5px; color: var(--wp-dim); }
 -@media (max-width: 620px), (pointer: coarse) { a.wp-node-name { min-height: 44px; display: inline-flex; align-items: center; } }
+ /* What a step keeps and runs on (`setting-words.ts`): a line each, in words, with where it is set. */
+ .wp-node-settings { margin: 3px 0 2px; font-size: 11px; line-height: 1.35; color: var(--wp-dim); overflow-wrap: anywhere; }
+diff --git a/src/dashboard/poll-while-visible.ts b/src/dashboard/poll-while-visible.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..52184b095a276448c56a28d4438fce6bb036c00c
+--- /dev/null
++++ b/src/dashboard/poll-while-visible.ts
+@@ -0,0 +1,92 @@
++/**
++ * A ROUTE READ AGAIN WHILE SOMEONE CAN SEE IT: one read at a time, the next asked for `everyMs` after this one has
++ * answered, as `usePolledJson` always did, and none while the page is hidden. A browser tab left open in the background
++ * asked for a workflow's figures every 15 seconds all day, about 16,300 requests a day from one laptop against the Skill
++ * Sync service's Cloudflare allowance of 100,000 (2026-12-25), for figures nobody was looking at.
++ *
++ * Hidden is the Page Visibility API's `document.visibilityState === 'hidden'`. When the page is hidden the waiting read is
++ * cancelled; a read already asked for still answers and is shown. When it is shown again the route is read at once, so
++ * nobody sees figures older than one interval after coming back, and the interval resumes from that answer.
++ *
++ * Pure, with no React and no JSX, so a test drives it with a page and a clock of its own.
++ */
++
++/** Whether the page can be seen, and word each time that changes. */
++export interface PageVisibility {
++  readonly isHidden: () => boolean;
++  /** Calls `changed` each time the page is hidden or shown, until the returned function is called. */
++  readonly watch: (changed: () => void) => () => void;
++}
++
++/** Runs `run` after `ms`, unless the returned function is called first. */
++export interface Timer {
++  readonly after: (ms: number, run: () => void) => () => void;
++}
++
++/** One read's answer: its body, or why there was none. */
++export type PolledRead<A> = { readonly data: A } | { readonly error: string };
++
++export interface VisiblePoll<A> {
++  readonly read: () => Promise<A>;
++  readonly everyMs: number;
++  readonly page: PageVisibility;
++  readonly timer: Timer;
++  readonly onRead: (answer: PolledRead<A>) => void;
++}
++
++/** The subset of the browser's `document` the poll reads. */
++export interface VisibilityDocument {
++  readonly visibilityState: string;
++  addEventListener(type: 'visibilitychange', listener: () => void): void;
++  removeEventListener(type: 'visibilitychange', listener: () => void): void;
++}
++
++export const pageVisibilityOf = (doc: VisibilityDocument): PageVisibility => ({
++  isHidden: () => doc.visibilityState === 'hidden',
++  watch: (changed) => {
++    doc.addEventListener('visibilitychange', changed);
++    return () => doc.removeEventListener('visibilitychange', changed);
++  },
++});
++
++export const browserTimer: Timer = {
++  after: (ms, run) => {
++    const waiting = setTimeout(run, ms);
++    return () => clearTimeout(waiting);
++  },
++};
++
++/** Starts reading; the returned function stops it, and an answer arriving after that is dropped. */
++export const pollWhileVisible = <A>({ read, everyMs, page, timer, onRead }: VisiblePoll<A>): (() => void) => {
++  let stopped = false;
++  let reading = false;
++  let cancelWait: (() => void) | null = null;
++  const stopWaiting = (): void => {
++    if (cancelWait !== null) cancelWait();
++    cancelWait = null;
++  };
++  const readNow = async (): Promise<void> => {
++    reading = true;
++    let answer: PolledRead<A>;
++    try {
++      answer = { data: await read() };
++    } catch (e) {
++      answer = { error: e instanceof Error ? e.message : String(e) };
++    }
++    reading = false;
++    if (stopped) return;
++    onRead(answer);
++    if (!page.isHidden()) cancelWait = timer.after(everyMs, () => { cancelWait = null; void readNow(); });
++  };
++  const unwatch = page.watch(() => {
++    if (page.isHidden()) stopWaiting();
++    // Shown again with no read asked for: one now. A read still answering schedules the next itself.
++    else if (!reading && cancelWait === null) void readNow();
++  });
++  if (!page.isHidden()) void readNow();
++  return () => {
++    stopped = true;
++    unwatch();
++    stopWaiting();
++  };
++};
 diff --git a/src/dashboard/workflows-dashboard.tsx b/src/dashboard/workflows-dashboard.tsx
+index e00549933c88cdef7d9d7310ebf621939a53f773..e50f7b08058561c10ea1275447753c9bbe58ed37 100644
 --- a/src/dashboard/workflows-dashboard.tsx
 +++ b/src/dashboard/workflows-dashboard.tsx
-@@ -8 +8 @@
+@@ -5,7 +5,7 @@
+  * workflow and opens one sub-workflow step at a time, a breadcrumb saying where it is. Alex, 2026-11-21: "a workflow is a
+  * workflow. stop building bespoke pages". So every workflow, at every depth, the top included, gets one page with the same
+  * sections, in the same order, whatever kind of workflow it is (`WorkflowPage`): its tasks as an addition with its runs and
 - * limits, its steps as a graph (`workflow-dag.tsx`), its tasks over time, why its tasks are blocked or need an agent,
 + * limits, the host's step diagram, its tasks over time, why its tasks are blocked or need an agent,
-@@ -26 +26 @@
+  * what its runs gave and cost, and where its runs stopped. A section with nothing to show says so in a line.
+  *
+  * Above it, the same on every page: what the project gives of its machine and its agents' account (the CPU limit, the stop
+@@ -23,7 +23,7 @@ import { drillLevel, kindWords, workflowsUnder, type DrillLevel } from './drilld
+ import { QueueBar } from './queue-bar';
+ import { QueueChart } from './queue-chart';
+ import { Breadcrumb, WorkflowTitle } from './workflow-drilldown';
 -import { WorkflowDag, type StepBox } from './workflow-dag';
 +interface StepBox { readonly href: string | null; readonly title: string; readonly body: ReactNode }
-@@ -68,0 +69 @@ export interface WorkflowsDashboardProps {
+ import { AgentUsageLine } from './agent-usage-line';
+ import type { AgentUsage } from './agent-usage';
+ import { MachineControls } from './machine-controls';
+@@ -33,6 +33,7 @@ import { LimitControl, LimitLines, RetentionLines, RunsLines, type LimitName, ty
+ 
+ export type { LimitName, SetLimit, SetSetting };
+ import { runsGoingWords } from './run-doing-words';
++import { browserTimer, pageVisibilityOf, pollWhileVisible } from './poll-while-visible';
+ 
+ /** What the page is given at each poll, all of it read at the request: every workflow, and where runs are now. */
+ export interface WorkflowsPageData {
+@@ -66,6 +67,7 @@ const cpuLine = (cpu: WorkflowsPageData['cpu'], now: number): string =>
+     : `CPU: the project used ${cpu.use.cores.toFixed(1)} of its ${cpu.limit}-core limit at ${whenAgo(cpu.use.at, now)}; ${cpu.use.held} slot${cpu.use.held === 1 ? '' : 's'} held, ${cpu.use.waiting} waiting.`;
+ 
+ export interface WorkflowsDashboardProps {
 +  readonly renderSteps: (graph: WorkflowFigures['graph'], box: (step: string) => StepBox) => ReactNode;
-@@ -341,0 +343 @@ export interface WorkflowPageProps {
+   readonly data: WorkflowsPageData | null;
+   /** Why the data could not be read, if it could not; the last data read stays shown. */
+   readonly error: string | null;
+@@ -96,28 +98,27 @@ export interface WorkflowsDashboardProps {
+   readonly hrefOf: (path: ReadonlyArray<string>) => string;
+ }
+ 
+-/** Polls a JSON route one request at a time, the next asked for when this one has answered. */
++/** Polls a JSON route one request at a time, the next asked for when this one has answered, and none while the page is hidden (`poll-while-visible.ts`). */
+ export const usePolledJson = <A,>(url: string | null, everyMs: number): { readonly data: A | null; readonly error: string | null } => {
+   const [data, setData] = useState<A | null>(null);
+   const [error, setError] = useState<string | null>(null);
+   useEffect(() => {
+     // No address, nothing to read: a part of the page the project gives no route for.
+     if (url === null) return;
+-    let alive = true;
+-    let next: ReturnType<typeof setTimeout> | undefined;
+-    const tick = async () => {
+-      try {
++    return pollWhileVisible<A>({
++      read: async () => {
+         const r = await fetch(url, { cache: 'no-store' });
+         if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
+-        const body = (await r.json()) as A;
+-        if (alive) { setData(body); setError(null); }
+-      } catch (e) {
+-        if (alive) setError(e instanceof Error ? e.message : String(e));
+-      }
+-      if (alive) next = setTimeout(() => void tick(), everyMs);
+-    };
+-    void tick();
+-    return () => { alive = false; clearTimeout(next); };
++        return (await r.json()) as A;
++      },
++      everyMs,
++      page: pageVisibilityOf(document),
++      timer: browserTimer,
++      onRead: (answer) => {
++        if ('data' in answer) { setData(answer.data); setError(null); }
++        else setError(answer.error);
++      },
++    });
+   }, [url, everyMs]);
+   return { data, error };
+ };
+@@ -339,6 +340,7 @@ function Section({ name, children }: { readonly name: string; readonly children:
+ }
+ 
+ export interface WorkflowPageProps {
 +  readonly renderSteps: WorkflowsDashboardProps['renderSteps'];
-@@ -378 +380 @@ function StepTimesPart({ step, times, now }: { readonly step: string; readonly t
+   readonly data: WorkflowsPageData;
+   /** The opened workflow's figures as last read, and why they could not be read, if they could not. */
+   readonly figures: { readonly data: WorkflowFigures | null; readonly error: string | null };
+@@ -375,7 +377,7 @@ function StepTimesPart({ step, times, now }: { readonly step: string; readonly t
+  * ONE WORKFLOW'S PAGE, THE SAME FOR EVERY WORKFLOW AT EVERY DEPTH: the breadcrumb, then the workflow opened and each of its
+  * sections in one order. Nothing here asks what kind of workflow it is; what differs is only what its records hold.
+  */
 -export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit, setSetting, times }: WorkflowPageProps) {
 +export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit, setSetting, times, renderSteps }: WorkflowPageProps) {
-@@ -438 +440 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
+   const level: DrillLevel = drillLevel(data.view, path);
+   const all = data.view.workflows;
+   const workflowOf = (name: string) => all.find((w) => w.name === name);
+@@ -435,7 +437,7 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
+       <Section name="Steps">
+         {level.steps.length === 0 ? <p className="wp-line wp-mut">It declares no steps.</p> : withFigures((f) => (
+           <>
 -            <WorkflowDag graph={f.graph} box={box(f)} />
 +            {renderSteps(f.graph, box(f))}
-@@ -505 +507 @@ function PolledWorkflowPage(props: Omit<WorkflowPageProps, 'figures' | 'times'>
+             <p className="wp-line wp-mut">{totalLine(f, w?.usesAgents ?? false)}</p>
+             {f.steps.every((s) => s.declared) ? null : (
+               <p className="wp-line wp-bad">Named by its records, no longer declared: {f.steps.filter((s) => !s.declared).map((s) => `${s.name} (${s.cost?.calls ?? 0} calls)`).join('; ')}</p>
+@@ -502,7 +504,7 @@ function PolledWorkflowPage(props: Omit<WorkflowPageProps, 'figures' | 'times'>
+   return <WorkflowPage {...props} figures={figures} {...(props.timesUrl === undefined ? {} : { times: own })} />;
+ }
+ 
 -export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHref, header, setLimit, setSetting, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
 +export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHref, header, setLimit, setSetting, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf, renderSteps }: WorkflowsDashboardProps) {
-@@ -527 +529 @@ export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHr
+   const now = Date.now() / 1000;
+   return (
+     <div className="wp-page">
+@@ -524,7 +526,7 @@ export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHr
+             <p className="wp-line">The app's records, for every workflow that sets none of its own:</p>
+             <RetentionLines level={{ kind: 'app' }} settings={data.view.appRetention} setSetting={setSetting} />
+           </div>
 -          <PolledWorkflowPage data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} timesUrl={timesUrl} sourceHref={sourceHref} setLimit={setLimit} setSetting={setSetting} />
 +          <PolledWorkflowPage renderSteps={renderSteps} data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} timesUrl={timesUrl} sourceHref={sourceHref} setLimit={setLimit} setSetting={setSetting} />
+         </>
+       )}
+     </div>
