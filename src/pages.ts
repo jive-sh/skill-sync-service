@@ -470,7 +470,10 @@ function renderAccounts() {
     ...accounts.filter((account) => providerOf(account) === provider).flatMap((account) => {
       const accountRow = el("tr", { class: "account" },
         el("td", { class: "nowrap", title: account.identity?.plan ? "plan: " + account.identity.plan : "" }, ...accountName(account)),
-        ...limitCells(account.limits, span, limits, credits, account.key.kind === "unidentified"),
+        // The limits run down beside the account's computers, so the account row is one line tall and its first computer
+        // sits right under its name, whatever the limit cells hold; on a phone those cells are off-screen to the right.
+        ...limitCells({ reading: account.limits, span, names: limits, credits, reasonBesideName: account.key.kind === "unidentified",
+          rows: 1 + account.machines.length }),
         el("td", { class: "nowrap", title: localHover(account.tool, account.localTotal) }, localText(account.localTotal)),
         el("td", { class: "muted nowrap", title: limitsSource(account) }, account.limits.state === "reading" ? stamp(account.limits.asOf) : ""));
       // The last computer closes the account's group, so the space below it sets the group apart from the next account.
@@ -479,28 +482,31 @@ function renderAccounts() {
       },
         el("td", { class: "nowrap", title: "~/" + reading.usage.home + (online.has(reading.machineKey) ? " · connected" : " · offline") },
           el("span", { class: "dot" }), " ", nameOf(reading.machineKey)),
-        span > 0 ? el("td", { colspan: String(span) }) : null,
         el("td", { class: "nowrap", title: localHover(account.tool, reading.usage.local) }, localText(reading.usage.local)),
         el("td", { class: "muted nowrap" }, stamp(reading.reportedAt))));
       return [accountRow, ...machineRows];
     })))));
 }
 
-/** One cell per limit column; a row with no reading spans them all with why, unless its account name already says it. */
-function limitCells(reading, span, names, credits, reasonBesideName) {
-  if (reading.state === "none") return [el("td", { colspan: String(span), class: "muted" }, reasonBesideName ? "" : reading.reason)];
-  if (reading.state === "unknown") return [el("td", { colspan: String(span), class: "warn", title: reading.reason }, "unknown: " + reading.reason)];
+/**
+ * One cell per limit column, each spanning the given number of table rows (the account's and its computers'); a row with no reading
+ * spans them all with why, unless its account name already says it.
+ */
+function limitCells({ reading, span, names, credits, reasonBesideName, rows }) {
+  const rowspan = String(rows);
+  if (reading.state === "none") return [el("td", { colspan: String(span), rowspan, class: "muted" }, reasonBesideName ? "" : reading.reason)];
+  if (reading.state === "unknown") return [el("td", { colspan: String(span), rowspan, class: "warn", title: reading.reason }, "unknown: " + reading.reason)];
   const cells = names.map((name) => {
     const window = reading.windows.find((candidate) => candidate.name === name);
-    if (window === undefined) return el("td", { class: "muted" }, "");
+    if (window === undefined) return el("td", { rowspan, class: "muted" }, "");
     // Started over since the reading: how much of the new window is used is not known yet.
-    if (window.resetsAt !== null && window.resetsAt <= Date.now()) return el("td", { class: "muted" }, "reset since");
+    if (window.resetsAt !== null && window.resetsAt <= Date.now()) return el("td", { rowspan, class: "muted" }, "reset since");
     const used = Math.round(window.usedPercent);
-    return el("td", { class: used >= 90 ? "warn" : "", title: window.resetsAt === null ? "" : "resets " + new Date(window.resetsAt).toLocaleString() },
+    return el("td", { rowspan, class: used >= 90 ? "warn" : "", title: window.resetsAt === null ? "" : "resets " + new Date(window.resetsAt).toLocaleString() },
       el("strong", {}, used + "%"), window.resetsAt === null ? "" : el("div", { class: "muted small nowrap" }, "resets in " + until(window.resetsAt)));
   });
   if (credits) {
-    cells.push(el("td", {}, reading.spent ? moneyText(reading.spent.used) + (reading.spent.limit ? " of " + moneyText(reading.spent.limit) : "") : ""));
+    cells.push(el("td", { rowspan }, reading.spent ? moneyText(reading.spent.used) + (reading.spent.limit ? " of " + moneyText(reading.spent.limit) : "") : ""));
   }
   return cells;
 }
