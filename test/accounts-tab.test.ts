@@ -34,21 +34,27 @@ const view = (account: Account) => {
   };
 };
 
+// Every kind of account row is followed by another account in its group, so the space after each kind is measured.
+const antigravityLimits = reading([limit("5-hour", 300, 12, 3 * HOUR + 20 * 60_000), limit("weekly", 10080, 30, 5 * DAY + 2 * HOUR)]);
+const antigravityUse = { state: "unknown", reason: "Antigravity's use on this computer is not read" };
+const bedrock = { state: "none", reason: "Uses Amazon Bedrock, not a Claude account" };
 const accounts = [
-  view({ tool: "antigravity", home: ".gemini", email: null, machines: [AGENTICLOUD],
-    limits: reading([limit("5-hour", 300, 12, 3 * HOUR + 20 * 60_000), limit("weekly", 10080, 30, 5 * DAY + 2 * HOUR)]),
-    local: { state: "unknown", reason: "Antigravity's use on this computer is not read" } }),
-  view({ tool: "claude", home: ".claude", email: null, machines: [FOX],
-    limits: { state: "none", reason: "Uses Amazon Bedrock, not a Claude account" }, local: spend(41, "bedrock") }),
+  view({ tool: "antigravity", home: ".gemini", email: null, machines: [AGENTICLOUD], limits: antigravityLimits, local: antigravityUse }),
+  view({ tool: "antigravity", home: ".gemini", email: null, machines: [PANDA], limits: antigravityLimits, local: antigravityUse }),
+  view({ tool: "claude", home: ".claude", email: null, machines: [FOX], limits: bedrock, local: spend(41, "bedrock") }),
+  view({ tool: "claude", home: ".claude", email: null, machines: [PANDA], limits: bedrock, local: spend(7, "bedrock") }),
   view({ tool: "claude", home: ".claude", email: null, machines: [AGENTICLOUD], limits: { state: "none", reason: "No one signed in" }, local: { state: "none" } }),
   view({ tool: "claude", home: ".claude", email: null, machines: [ROSE], limits: { state: "none", reason: "signed out" }, local: { state: "none" } }),
-  view({ tool: "claude", home: ".claude-alex", email: "personal@example.com", machines: [AGENTICLOUD],
-    limits: reading([limit("weekly", 10080, 25, 4 * DAY), limit("weekly Fable", 10080, 0, 4 * DAY)]), local: spend(12, null) }),
   view({ tool: "claude", home: ".claude-work", email: "work@example.com", machines: [PANDA, AGENTICLOUD],
     limits: reading([limit("5-hour", 300, 0, 2 * HOUR), limit("weekly", 10080, 69, 2 * DAY)]), local: spend(88, null) }),
+  view({ tool: "claude", home: ".claude-alex", email: "personal@example.com", machines: [AGENTICLOUD],
+    limits: reading([limit("weekly", 10080, 25, 4 * DAY), limit("weekly Fable", 10080, 0, 4 * DAY)]), local: spend(12, null) }),
   view({ tool: "codex", home: ".codex", email: "personal@example.com", machines: [AGENTICLOUD],
     limits: reading([limit("5-hour", 300, 3, 2 * HOUR), limit("weekly", 10080, 40, 3 * DAY)]),
     local: { state: "tokens", periodDays: 30, count: 1_200_000, sessions: 4 } }),
+  view({ tool: "codex", home: ".codex", email: "work@example.com", machines: [PANDA],
+    limits: reading([limit("5-hour", 300, 8, 1 * HOUR), limit("weekly", 10080, 22, 6 * DAY)]),
+    local: { state: "tokens", periodDays: 30, count: 300_000, sessions: 1 } }),
 ];
 const machine = (key: string, id: string, online: boolean) =>
   ({ key, id, online, daemonVersion: "0.45.4", lastSeen: now, discordBot: null, slackBot: null, folders: [] });
@@ -83,10 +89,13 @@ async function openAccounts(input: { readonly width: number; readonly colorSchem
   return { page, errors };
 }
 
-/** Each row of the table as read on screen: its kind, its cells' text, and where its text starts and ends. */
+/**
+ * Each row of the table as read on screen: its kind, its cells' text, and where the text of its Account column starts
+ * and ends. That column is what a phone shows; the limit columns are off-screen to the right there.
+ */
 const readRows = (page: Page) => page.$$eval("#accounts tbody tr", (rows) => rows.map((row) => {
-  // Only the text's own boxes: a range over the whole row would measure its cells, which touch the next row's.
-  const texts = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  // Only the text's own boxes: a range over a cell would measure the cell, which touches the next row's.
+  const texts = document.createTreeWalker(row.querySelector("td")!, NodeFilter.SHOW_TEXT);
   const boxes: DOMRect[] = [];
   for (let node = texts.nextNode(); node !== null; node = texts.nextNode()) {
     if (node.textContent!.trim() === "") continue;
@@ -117,16 +126,21 @@ for (const width of [390, 1280]) {
         expect(computers.length).toBeGreaterThan(0);
         const next = own === -1 ? undefined : rows[index + 1 + own];
         if (next === undefined || next.kind !== "account") return;
-        // The space above a computer, inside its group, against the space below the group, before the next account.
+        // In the Account column: from the account's text to its first computer, against from its last computer to the
+        // next account's text. A computer must sit at most half as far from its own account as from the next one.
         const inside = computers[0]!.textTop - row.textBottom;
         const between = next.textTop - computers.at(-1)!.textBottom;
+        console.log(`Account column at ${width} px, ${colorScheme}: ${row.cells[0]!.replace("\n", " / ")} → first computer ${inside.toFixed(1)} px; `
+          + `last computer → ${next.cells[0]!.replace("\n", " / ")} ${between.toFixed(1)} px`);
         expect(between).toBeGreaterThanOrEqual(2 * Math.max(inside, 0));
         expect(between - inside).toBeGreaterThanOrEqual(12);
         expect(next.ruleAbove).toBe(true);
         expect(computers.every((computer) => !computer.ruleAbove)).toBe(true);
         checked++;
       });
-      expect(checked).toBe(3);
+      // Antigravity, Bedrock, a folder nobody is signed in to, an older daemon's folder, an account with limits on two
+      // computers, and an account with limits on one.
+      expect(checked).toBe(6);
       // Two accounts on their computers: work@example.com on panda and agenticloud, each listed under it.
       const work = rows.findIndex((row) => row.cells[0] === "work@example.com");
       expect(rows.slice(work + 1, work + 3).map((row) => row.cells[0])).toEqual(["panda", "agenticloud"]);
@@ -142,13 +156,15 @@ for (const width of [390, 1280]) {
       const folders = rows.filter((row) => row.kind === "account" && row.cells[0]!.startsWith("~/"));
       expect(folders.map((row) => row.cells[0]!.split("\n"))).toEqual([
         ["~/.gemini", "Signed in; account not named"],
+        ["~/.gemini", "Signed in; account not named"],
+        ["~/.claude", "Uses Amazon Bedrock, not a Claude account"],
         ["~/.claude", "Uses Amazon Bedrock, not a Claude account"],
         ["~/.claude", "No one signed in"],
         // A daemon before 0.45.4 sends its own words, shown as sent.
         ["~/.claude", "signed out"],
       ]);
       // The reason is beside the folder, so the limit columns do not repeat it.
-      expect(folders.slice(1).map((row) => row.cells[1])).toEqual(["", "", ""]);
+      expect(folders.slice(2).map((row) => row.cells[1])).toEqual(["", "", "", ""]);
       // A folder that does not exist on a computer is never reported, so it has no row.
       expect(rows.some((row) => row.cells[0] === "~/.claude-work")).toBe(false);
       const antigravity = folders[0]!.cells;
