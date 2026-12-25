@@ -155,7 +155,7 @@ document.getElementById("go").onclick = async () => {
 
 /**
  * The dashboard, in three tabs kept in the address's hash so a reload stays on one:
- * - Accounts: a table of every Claude, Codex and Grok account on the running computers (`renderAccounts`).
+ * - Accounts: a table of every Claude, Codex, Grok and Antigravity account on the running computers (`renderAccounts`).
  * - Skills & computers: the skills every enabled folder shares, and a tree of computers → skills folders (Claude's,
  *   Codex's and Grok's), each folder one line with its checkbox and counts, opening to its skills and their files.
  * - Workflows: read-only diagrams from the selected computer, loaded on demand from /workflows.js.
@@ -202,12 +202,15 @@ export const dashboardPage = (version: string): Response => new Response(
  @keyframes spin{to{transform:rotate(360deg)}}
  .empty{color:var(--muted);font-size:.9rem;margin:.3rem 0}
  table.usage{border-collapse:collapse;width:100%;font-size:.88rem;background:var(--card);border:1px solid var(--line);border-radius:.6rem}
- table.usage th{text-align:left;font-weight:600;color:var(--muted);font-size:.8rem;white-space:nowrap}
+ table.usage th{text-align:left;font-weight:600;color:var(--muted);font-size:.875rem;white-space:nowrap}
+ table.usage .small{font-size:.875rem}
  table.usage th,table.usage td{padding:.4rem .7rem;border-bottom:1px solid var(--line);vertical-align:top}
  table.usage tr:last-child td{border-bottom:none}
- table.usage tr.machine-use td{border-bottom:none;padding-top:.1rem;padding-bottom:.1rem;font-size:.84rem}
+ table.usage tr.machine-use td{border-bottom:none;padding-top:.1rem;padding-bottom:.1rem;font-size:.875rem}
+ table.usage tr.machine-use.last td{padding-bottom:.9rem}
  table.usage tr.provider td{font-weight:600;padding-top:.7rem;border-bottom:none}
- table.usage tr.account td{border-bottom:none}
+ table.usage tr.account td{border-bottom:none;border-top:1px solid var(--line);padding-top:.9rem}
+ table.usage tr.provider+tr.account td{border-top:none;padding-top:.4rem}
  table.usage tr.account td:first-child{padding-left:1.6rem}
  table.usage tr.machine-use td:first-child{padding-left:3rem}
  table.usage tbody{border-bottom:1px solid var(--line)} table.usage tbody:last-child{border-bottom:none}
@@ -395,7 +398,7 @@ const until = (at) => {
 const moneyText = (money) => (money.amountMinor / 10 ** money.exponent)
   .toLocaleString(undefined, { style: "currency", currency: money.currency });
 const tokenText = (count) => new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(count);
-const TOOL_NAMES = { claude: "Claude", codex: "Codex", grok: "Grok" };
+const TOOL_NAMES = { claude: "Claude", codex: "Codex", grok: "Grok", antigravity: "Antigravity" };
 /** Where each tool's figure for this machine's use comes from, for the hover on it. */
 const LOCAL_SOURCES = {
   claude: "Claude Code's own estimate at list price, saved in each session's file when the session ends, is cleared,"
@@ -418,10 +421,17 @@ const stamp = (at) => {
   return day + clock + " · " + ago(at);
 };
 const onlineMachines = () => new Set(snapshot.machines.filter((machine) => machine.online).map((machine) => machine.key));
-/** An account by its email or the id its tool gives; one its tool cannot name is its folder, marked unidentified. */
+/**
+ * An account by its email or the id its tool gives; one its tool cannot name is its folder, with why there is no
+ * account under it. That reason is the daemon's own words when it gave one (No one signed in, Uses Amazon Bedrock):
+ * a daemon before 0.45.4 says "signed out" or "Amazon Bedrock has no plan limits", shown as sent.
+ */
 const accountName = (account) => account.key.kind === "email" ? [account.key.email]
   : account.key.kind === "id" ? [account.key.id]
-  : ["~/" + account.key.home, el("span", { class: "muted small" }, " unidentified")];
+  : ["~/" + account.key.home, el("div", { class: "muted small" }, noAccountReason(account.limits))];
+const noAccountReason = (limits) => limits.state === "none" ? limits.reason
+  : limits.state === "unknown" ? "Couldn't read the account"
+  : "Signed in; account not named";
 
 /**
  * One row per account (grouped by the hub), with its limits from the freshest reading any
@@ -460,11 +470,12 @@ function renderAccounts() {
     ...accounts.filter((account) => providerOf(account) === provider).flatMap((account) => {
       const accountRow = el("tr", { class: "account" },
         el("td", { class: "nowrap", title: account.identity?.plan ? "plan: " + account.identity.plan : "" }, ...accountName(account)),
-        ...limitCells(account.limits, span, limits, credits),
+        ...limitCells(account.limits, span, limits, credits, account.key.kind === "unidentified"),
         el("td", { class: "nowrap", title: localHover(account.tool, account.localTotal) }, localText(account.localTotal)),
         el("td", { class: "muted nowrap", title: limitsSource(account) }, account.limits.state === "reading" ? stamp(account.limits.asOf) : ""));
-      const machineRows = account.machines.map((reading) => el("tr", {
-        class: "machine-use" + (online.has(reading.machineKey) ? " online" : ""),
+      // The last computer closes the account's group, so the space below it sets the group apart from the next account.
+      const machineRows = account.machines.map((reading, index) => el("tr", {
+        class: "machine-use" + (online.has(reading.machineKey) ? " online" : "") + (index === account.machines.length - 1 ? " last" : ""),
       },
         el("td", { class: "nowrap", title: "~/" + reading.usage.home + (online.has(reading.machineKey) ? " · connected" : " · offline") },
           el("span", { class: "dot" }), " ", nameOf(reading.machineKey)),
@@ -475,9 +486,9 @@ function renderAccounts() {
     })))));
 }
 
-/** One cell per limit column; a row with no reading spans them all with why. */
-function limitCells(reading, span, names, credits) {
-  if (reading.state === "none") return [el("td", { colspan: String(span), class: "muted" }, reading.reason)];
+/** One cell per limit column; a row with no reading spans them all with why, unless its account name already says it. */
+function limitCells(reading, span, names, credits, reasonBesideName) {
+  if (reading.state === "none") return [el("td", { colspan: String(span), class: "muted" }, reasonBesideName ? "" : reading.reason)];
   if (reading.state === "unknown") return [el("td", { colspan: String(span), class: "warn", title: reading.reason }, "unknown: " + reading.reason)];
   const cells = names.map((name) => {
     const window = reading.windows.find((candidate) => candidate.name === name);
