@@ -681,3 +681,66 @@ test.each(cases)("$tab at $width px in $colorScheme with $version data", async (
     await page.close();
   }
 });
+
+// A background tab asked for each computer's figures every 15 s all day, about 16,300 requests a day from one laptop
+// against the Worker's free allowance of 100,000 (jive-sh/skill-sync-service#3). The page's clock is Playwright's, so
+// intervals pass at once; hidden and shown are the Page Visibility API's state and event, set as a browser sets them.
+test("Skill refinement asks for figures every 15 s while visible, never while hidden, and at once when shown again", async () => {
+  const INTERVAL = 15_000;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 844 } });
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const isFigures = (url: string) => new URL(url).pathname === "/dashboard/refinement-figures";
+  let asked = 0;
+  page.on("request", request => { if (isFigures(request.url())) asked++; });
+  const answered = () => page.waitForResponse(response => isFigures(response.url()));
+  const requested = () => page.waitForRequest(request => isFigures(request.url()), { timeout: 5_000 });
+  // The next read is scheduled once the page has taken the answer, a few tasks after the response arrives.
+  const taken = () => Bun.sleep(500);
+  const setVisibility = (state: "hidden" | "visible") => page.evaluate(next => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => next });
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => next === "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, state);
+  try {
+    await page.clock.install();
+    await serveDashboard(page, "graph", errors);
+    const first = answered();
+    await page.goto("https://skill-sync.test/#refinement");
+    await first;
+    await taken();
+    expect(asked).toBe(1);
+
+    // Visible: the next read comes one interval after the answer, as before.
+    await page.clock.runFor(INTERVAL - 1_000);
+    await taken();
+    expect(asked).toBe(1);
+    const second = answered();
+    await page.clock.runFor(2_000);
+    await second;
+    await taken();
+    expect(asked).toBe(2);
+
+    // Hidden for four intervals: no read.
+    await setVisibility("hidden");
+    await page.clock.runFor(INTERVAL * 4);
+    await taken();
+    expect(asked).toBe(2);
+
+    // Shown: a read at once, with no time passing, then the interval resumes from its answer.
+    const onReturn = requested();
+    const returnAnswered = answered();
+    await setVisibility("visible");
+    await onReturn;
+    await returnAnswered;
+    await taken();
+    expect(asked).toBe(3);
+    const resumed = answered();
+    await page.clock.runFor(INTERVAL + 1_000);
+    await resumed;
+    expect(asked).toBe(4);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.close();
+  }
+});
