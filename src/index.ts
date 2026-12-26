@@ -2,6 +2,7 @@ import {
   invalidPathReason, isSkillName, skillOf, type FoldersRequest, type FoldersResponse, type ListFilesResponse,
   type PutFileRequest, MACHINE_MISMATCH_STATUS,
 } from "@jive-sh/skill-sync";
+import { Option, Schema } from "effect";
 import { Function, Query, Table } from "effect-qb";
 import { Query as SqliteQuery } from "effect-qb/sqlite";
 import { isClaimed, loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
@@ -80,6 +81,13 @@ export default {
         if (url.searchParams.get("token") !== env.DEV_TOKEN) return json({ error: "unauthorized" }, 401);
         return new Response(null, { status: 303, headers: { location: "/", "set-cookie": devSessionCookie(env.DEV_TOKEN) } });
       }
+      if (method === "POST" && path === "/dev/bucket-changes" && env.DEV_TOKEN) {
+        // Local development only, as /dev/session: local Wrangler sends no R2 notifications, so the end-to-end test hands
+        // the notifications R2 would send to what the Queue consumer runs.
+        if (url.searchParams.get("token") !== env.DEV_TOKEN) return json({ error: "unauthorized" }, 401);
+        for (const body of await request.json() as unknown[]) await recordBucketChange(env, body);
+        return json({ ok: true });
+      }
       if (method === "GET" && path === "/dashboard/live") {
         // The cookie is SameSite=Strict, but a WebSocket handshake is checked by Origin as well, because
         // that is the one header a hostile page cannot forge from a browser.
@@ -113,6 +121,29 @@ export default {
       return json({ error: "not found" }, 404);
     } catch (cause) {
       return json({ error: cause instanceof Error ? cause.message : String(cause) }, 500);
+    }
+  },
+
+  /**
+   * The skills bucket's change notifications (wrangler.jsonc `queues.consumers`). A message that fails is retried alone
+   * until its last try, which logs that the change was not recorded.
+   */
+  async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
+    for (const message of batch.messages) {
+      try {
+        await recordBucketChange(env, message.body);
+        message.ack();
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        if (message.attempts < BUCKET_CHANGE_ATTEMPTS) {
+          console.error(`skills bucket: message ${message.id} failed on attempt ${message.attempts} of ${BUCKET_CHANGE_ATTEMPTS} and is retried: ${reason}`);
+          message.retry();
+        } else {
+          console.error(`skills bucket: the change to ${bucketChangeKey(message.body)} was not recorded: its notification failed all ${BUCKET_CHANGE_ATTEMPTS} attempts (${reason}). `
+            + "Every computer keeps the version it has until that file changes again.");
+          message.ack();
+        }
+      }
     }
   },
 };
@@ -234,8 +265,12 @@ async function addSkill(path: string, env: Env): Promise<Response> {
   if (!isSkillName(skill)) {
     return json({ error: `"${skill}" is not a skill name: lowercase letters and digits in hyphen-joined words, at most 64 characters` }, 400);
   }
-  return await hub(env).fetch("https://hub/add-skill", { method: "POST", body: JSON.stringify({ skill }) });
+  return await putOnSyncedList(env, skill);
 }
+
+/** Asks the hub to put `skill` on the synced list (`Hub.setSkill`); answers with `AddSkillResponse`. */
+const putOnSyncedList = (env: Env, skill: string): Promise<Response> =>
+  hub(env).fetch("https://hub/add-skill", { method: "POST", body: JSON.stringify({ skill }) });
 
 /** The synced list with each skill's live file count and latest edit, for `skill-sync list`: the hub holds every table it needs. */
 async function listSkills(env: Env): Promise<Response> {
@@ -285,11 +320,26 @@ async function putFile(request: Request, env: Env, machineKey: string): Promise<
 
   if (ifHash !== undefined) return await putFileIfHash(env, machineKey, { path, hash, ifHash, editedAt: Math.floor(editedAt) });
 
+  if (!(await recordLaterEdit(env, { machineKey, path, hash, editedAt: Math.floor(editedAt) }))) {
+    const current = await heldVersion(env, path);
+    // Already the version held: nothing to change, and nothing for the sender to apply.
+    if ((current?.hash ?? null) === hash) return json({ ok: true, unchanged: true });
+    return json({ error: "a later edit is held", currentHash: current?.hash ?? null, currentEditedAt: current?.edited_at ?? 0 }, 409);
+  }
+  return json({ ok: true });
+}
+
+/**
+ * Makes `hash` (null for a deletion) the version of `path` if it was edited later than the version held and differs from
+ * it, then tells every daemon; returns whether it did. A daemon's push (`putFile`) and a change to the skills bucket
+ * (`recordBucketObject`) both write the file list here, so the two cannot differ in what a change does.
+ */
+async function recordLaterEdit(env: Env, input: { readonly machineKey: string; readonly path: string; readonly hash: string | null; readonly editedAt: number }): Promise<boolean> {
   // The latest edit wins: the write lands only if it was edited later than the version held, decided in
   // one statement so two machines writing at once cannot both win. The counter lives in the table rather
   // than a separate row for the same reason.
   const written = await rows(env.DB, Query.insert(files, {
-    path, hash, seq: nextSeq(), updated_at: Date.now(), updated_by_key: machineKey, edited_at: Math.floor(editedAt),
+    path: input.path, hash: input.hash, seq: nextSeq(), updated_at: Date.now(), updated_by_key: input.machineKey, edited_at: input.editedAt,
   }).pipe(
     SqliteQuery.onConflict(["path"], {
       update: {
@@ -302,19 +352,13 @@ async function putFile(request: Request, env: Env, machineKey: string): Promise<
       where: Query.and(Query.gt(Query.excluded(files.edited_at), files.edited_at), Query.isDistinctFrom(Query.excluded(files.hash), files.hash)),
     }),
     Query.returning({ path: files.path })));
+  if (written.length === 0) return false;
 
-  if (written.length === 0) {
-    const current = await heldVersion(env, path);
-    // Already the version held: nothing to change, and nothing for the sender to apply.
-    if ((current?.hash ?? null) === hash) return json({ ok: true, unchanged: true });
-    return json({ error: "a later edit is held", currentHash: current?.hash ?? null, currentEditedAt: current?.edited_at ?? 0 }, 409);
-  }
-
-  await markSkill(env, skillOf(path));
+  await markSkill(env, skillOf(input.path));
   // Every connected daemon syncs now rather than at its next poll — including the writer's, whose other
   // folders need the change too.
   await hub(env).fetch("https://hub/changed", { method: "POST" });
-  return json({ ok: true });
+  return true;
 }
 
 /**
@@ -382,6 +426,69 @@ const nextSeq = () => {
 /** The version of `path` held now, for a write that was refused. */
 const heldVersion = (env: Env, path: string) =>
   firstRow(env.DB, Query.select({ hash: files.hash, edited_at: files.edited_at }).pipe(Query.from(files), Query.where(Query.eq(files.path, path))));
+
+/**
+ * Changes made straight to the skills bucket (`SKILLS`) are recorded in the file list under this machine (migration 0005):
+ * `files.updated_by_key` references `machines`, and `listFiles` joins on it. It has no device token, so it never signs in,
+ * and no daemon can claim it: a Jive machine key is "B" and 86 base64url characters (`isMachineKey`).
+ */
+const SKILLS_BUCKET_MACHINE_KEY = "bucket:jive-skills";
+/**
+ * Tries of one change. They are an hour apart (wrangler.jsonc `retry_delay`), so the last is 23 hours after the first,
+ * within the 24 hours Workers Free keeps a message.
+ */
+const BUCKET_CHANGE_ATTEMPTS = 24;
+
+/** The part of an R2 event notification this reads (https://developers.cloudflare.com/r2/buckets/event-notifications/#message-format). */
+const BucketChange = Schema.Struct({ object: Schema.Struct({ key: Schema.String }), eventTime: Schema.String });
+const decodeBucketChange = Schema.decodeUnknownOption(BucketChange);
+
+/**
+ * Records one change notification from the skills bucket. Which object changed is all it takes from it: the object's
+ * state now is what gets recorded (`recordBucketObject`), so a notification delivered twice, or after a later change to
+ * the same key, records the newest state once.
+ */
+async function recordBucketChange(env: Env, body: unknown): Promise<void> {
+  const maybeChange = decodeBucketChange(body);
+  if (Option.isNone(maybeChange)) {
+    console.error(`skills bucket: a notification with no object key or event time was dropped: ${JSON.stringify(body).slice(0, 500)}`);
+    return;
+  }
+  const eventTime = Date.parse(maybeChange.value.eventTime);
+  await recordBucketObject(env, maybeChange.value.object.key, Number.isFinite(eventTime) ? eventTime : Date.now());
+}
+
+/** The key a change notification names, for a log line; "an unreadable notification" when it names none. */
+const bucketChangeKey = (body: unknown): string =>
+  Option.match(decodeBucketChange(body), { onNone: () => "an unreadable notification", onSome: (change) => JSON.stringify(change.object.key) });
+
+/**
+ * Records `key`'s state in the skills bucket now as its version in the file list, through the same write as a daemon's push
+ * (`recordLaterEdit`), with the object's upload time as its edit time: its bytes go to `CONTENT` under their SHA-256, where
+ * daemons download content (`getContent`); a key with no object is recorded as deleted at `deletedAt`. A
+ * `<skill>/SKILL.md` puts its skill on the synced list first, so each daemon is already syncing the skill when it is told
+ * of the file.
+ */
+async function recordBucketObject(env: Env, key: string, deletedAt: number): Promise<void> {
+  const badPath = invalidPathReason(key);
+  if (badPath) {
+    console.error(`skills bucket: ${JSON.stringify(key)} is not recorded: ${badPath}`);
+    return;
+  }
+  const object = await env.SKILLS.get(key);
+  if (object === null) {
+    const written = await recordLaterEdit(env, { machineKey: SKILLS_BUCKET_MACHINE_KEY, path: key, hash: null, editedAt: deletedAt });
+    console.log(`skills bucket: ${key} deleted, ${written ? "recorded" : "already recorded or a later edit is held"}`);
+    return;
+  }
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  const hash = await sha256Bytes(bytes);
+  await env.CONTENT.put(hash, bytes);
+  const skill = skillOf(key);
+  if (key === `${skill}/SKILL.md` && isSkillName(skill)) await putOnSyncedList(env, skill);
+  const written = await recordLaterEdit(env, { machineKey: SKILLS_BUCKET_MACHINE_KEY, path: key, hash, editedAt: object.uploaded.getTime() });
+  console.log(`skills bucket: ${key} at ${hash}, ${written ? "recorded" : "already recorded or a later edit is held"}`);
+}
 
 /** A folder and skill as one string, to compare a reported skill with a recorded one. */
 const skillKey = (folder: string, skill: string): string => JSON.stringify([folder, skill]);

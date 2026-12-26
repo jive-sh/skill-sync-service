@@ -7,6 +7,8 @@ export interface Env {
   readonly HUB: DurableObjectNamespace<Hub>;
   readonly CF_VERSION_METADATA: WorkerVersionMetadata;
   readonly CONTENT: R2Bucket;
+  /** `jive-skills`: every synced file at its path, which the skill refinement workflow writes. Empty until it becomes the truth. */
+  readonly SKILLS: R2Bucket;
   /**
    * Only set in `.dev.vars`, never in a deployment. A passkey ceremony needs a real browser and a real
    * authenticator, so without an escape hatch the service would be untestable locally — and weakening

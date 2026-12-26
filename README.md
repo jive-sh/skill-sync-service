@@ -27,6 +27,27 @@ skill-sync 0.32 or 0.33 must also sign with that key. Computers that migration 0
 (`machine-<n>`) have no ID: they start no session until someone names them, by `skill-sync login --id <id>` or a
 dashboard rename.
 
+## Changes made in the skills bucket
+
+The R2 bucket `jive-skills` is meant to hold every synced file at its path. The skill refinement workflow will write
+it through Jive's object store, never through this service. Until the next ticket copies today's files into it
+([issue 7](https://github.com/jive-sh/skill-sync-service/issues/7)), the bucket is empty and only tests write to it.
+
+When an object in the bucket is written or deleted, R2 sends a notification to the Queue `jive-skills-changes`. This
+Worker's Queue consumer then records the change:
+
+1. It reads the object as it is now, so a notification delivered twice, or after a later change, records the newest
+   state once.
+2. It copies the bytes into `jive-skill-sync-content` under their SHA-256, where daemons download content.
+3. For a `SKILL.md` directly inside a top-level folder, it puts that folder on the synced list.
+4. It writes the file list the way a daemon's push does, with the object's upload time as the edit time, and records a
+   deleted object as a deletion. The change shows as made by `skill-refinement`, a machine that never signs in.
+5. The hub tells every daemon, which pulls the change like any other.
+
+A change that fails is tried again every hour, 24 times in all, within the 24 hours the Queue keeps a message. A change
+that fails every try, or one R2 never sends, isn't recorded, and every computer keeps the version it has until that file
+changes again; the log line `skills bucket: the change to "<key>" was not recorded` shows the first case.
+
 ## Inspect a workflow
 
 Open [Workflows](https://skill-sync.jive.sh/#workflows) and choose a computer and a workflow.
@@ -171,6 +192,12 @@ for `jive-skill-sync` using its GitHub Actions identity. Only then can Wrangler 
 the D1 migrations in `migrations/` and deploy the Worker. There is no repository secret fallback.
 A brand-new credential is refused by D1 for a few seconds, so the deploy asks D1 for `SELECT 1` every
 2 seconds, for up to 60 seconds, before it migrates.
+
+Before it migrates, the deploy also creates the Queue `jive-skills-changes` if it's missing. It then stops unless the
+bucket `jive-skills` exists with a rule sending every object-create and object-delete event to that Queue. The deploy
+creates neither the bucket nor the rule. Reading them takes R2 read access (**Workers R2 Storage Read**), which today's
+credential doesn't include, so until that changes a deploy is expected to stop at this check, before migrating, and leave
+the live service unchanged.
 
 ### Release order
 

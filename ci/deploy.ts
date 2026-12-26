@@ -78,15 +78,85 @@ export async function waitForD1Access(input: {
   }
 }
 
+/** The R2 actions the skills bucket's notification rule sends: R2's `object-create` and `object-delete` event types. */
+const BUCKET_CHANGE_ACTIONS = ["PutObject", "CopyObject", "CompleteMultipartUpload", "DeleteObject", "LifecycleDeletion"] as const;
+const cloudflareAnswer = z.object({ success: z.boolean(), result: z.unknown() });
+
+/**
+ * Creates the queue `queue` when it is missing, then checks that the R2 bucket `bucket` exists and that a rule sends every
+ * change to it to `queue`, through Cloudflare's API with `token`. This service creates neither the bucket nor the rule.
+ * Anything missing, or a check the token is refused, fails the deploy with what is missing, before anything is migrated
+ * or deployed. A queue created by a deploy that then stopped is found by the next one.
+ * https://developers.cloudflare.com/api/resources/queues/methods/create/
+ * https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/get/
+ * https://developers.cloudflare.com/api/resources/r2/subresources/buckets/subresources/event_notifications/methods/get/
+ */
+export async function ensureBucketChanges(input: {
+  readonly accountId: string; readonly token: string; readonly bucket: string; readonly queue: string;
+}, send = fetch): Promise<void> {
+  const account = `https://api.cloudflare.com/client/v4/accounts/${input.accountId}`;
+  async function call(request: {
+    readonly doing: string; readonly permission: string; readonly url: string; readonly body?: object;
+  }): Promise<{ readonly found: boolean; readonly result: unknown }> {
+    const response = await send(request.url, {
+      method: request.body === undefined ? "GET" : "POST", redirect: "error", signal: AbortSignal.timeout(30000),
+      headers: { Authorization: "Bearer " + input.token, "Content-Type": "application/json" },
+      ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw Error(`The deploy credential may not ${request.doing}: Cloudflare refused it (HTTP ${response.status}), `
+        + `as a token without the "${request.permission}" permission group is refused. Nothing was migrated or deployed.`);
+    }
+    if (response.status === 404 && request.body === undefined) return { found: false, result: null };
+    const answer = cloudflareAnswer.safeParse(await response.json().catch(() => null));
+    if (!response.ok || !answer.success || !answer.data.success) throw Error(`Cloudflare failed to ${request.doing} (HTTP ${response.status}).`);
+    return { found: true, result: answer.data.result };
+  }
+
+  const queueRecord = z.object({ queue_id: z.string().min(1), queue_name: z.string() });
+  const listed = await call({ doing: `list the queue ${input.queue}`, permission: "Workers Scripts Write", url: `${account}/queues?name=${encodeURIComponent(input.queue)}` });
+  const maybeQueue = z.array(queueRecord).parse(listed.result).find((queue) => queue.queue_name === input.queue);
+  const queueId = maybeQueue !== undefined ? maybeQueue.queue_id : queueRecord.parse((await call({
+    doing: `create the queue ${input.queue}`, permission: "Workers Scripts Write", url: `${account}/queues`, body: { queue_name: input.queue },
+  })).result).queue_id;
+  console.log(`Queue ${input.queue} ${maybeQueue !== undefined ? "exists" : "created"}.`);
+
+  const bucket = await call({ doing: `read the R2 bucket ${input.bucket}`, permission: "Workers R2 Storage Read", url: `${account}/r2/buckets/${input.bucket}` });
+  if (!bucket.found) throw Error(`The R2 bucket ${input.bucket} does not exist; this deploy does not create it. Nothing was migrated or deployed.`);
+  const configured = await call({
+    doing: `read the notification rules of ${input.bucket}`, permission: "Workers R2 Storage Read",
+    url: `${account}/event_notifications/r2/${input.bucket}/configuration/queues/${queueId}`,
+  });
+  const rules = z.object({ rules: z.array(z.object({ actions: z.array(z.string()), prefix: z.string().optional(), suffix: z.string().optional() })).optional() })
+    .parse(configured.found ? configured.result : {}).rules ?? [];
+  // A rule with a prefix or suffix sends only some keys' changes, so only a rule for every key counts.
+  const sent = new Set(rules.filter((rule) => !rule.prefix && !rule.suffix).flatMap((rule) => rule.actions));
+  const unsent = BUCKET_CHANGE_ACTIONS.filter((action) => !sent.has(action));
+  if (unsent.length > 0) {
+    throw Error(`No notification rule sends ${unsent.join(", ")} on the R2 bucket ${input.bucket} to the queue ${input.queue}; `
+      + `this deploy does not create it. Nothing was migrated or deployed.`);
+  }
+  console.log(`R2 bucket ${input.bucket} exists and sends every change to ${input.queue}.`);
+}
+
 if (import.meta.main) {
   // This ID selects the Jive account. Only the signed deploy job has a grant on this Worker.
   const variables = await deploymentCredentials("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft", process.env);
   console.log("::add-mask::" + variables.CLOUDFLARE_API_TOKEN);
   const { default: wrangler } = await import("../wrangler.jsonc");
-  const database = z.object({ d1_databases: z.array(z.object({ database_id: z.string() })).length(1) }).parse(wrangler).d1_databases[0]!;
+  const config = z.object({
+    d1_databases: z.array(z.object({ database_id: z.string() })).length(1),
+    r2_buckets: z.array(z.object({ binding: z.string(), bucket_name: z.string() })),
+    queues: z.object({ consumers: z.array(z.object({ queue: z.string() })).length(1) }),
+  }).parse(wrangler);
+  const database = config.d1_databases[0]!;
   // Well inside the token's 5 minutes, leaving time for the migrations and the deploy.
   await waitForD1Access({ accountId: variables.CLOUDFLARE_ACCOUNT_ID, token: variables.CLOUDFLARE_API_TOKEN,
     databaseId: database.database_id, timeoutMs: 60_000, intervalMs: 2_000 });
+  const skills = config.r2_buckets.find((bucket) => bucket.binding === "SKILLS");
+  if (skills === undefined) throw Error("wrangler.jsonc binds no SKILLS bucket.");
+  await ensureBucketChanges({ accountId: variables.CLOUDFLARE_ACCOUNT_ID, token: variables.CLOUDFLARE_API_TOKEN,
+    bucket: skills.bucket_name, queue: config.queues.consumers[0]!.queue });
   const env: NodeJS.ProcessEnv = { ...process.env, ...variables };
   delete env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   delete env.ACTIONS_ID_TOKEN_REQUEST_URL;

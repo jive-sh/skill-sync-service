@@ -24,8 +24,17 @@
     { "tag": "v1", "new_sqlite_classes": ["Hub"] }
   ],
   "r2_buckets": [
-    { "binding": "CONTENT", "bucket_name": "jive-skill-sync-content" }
+    { "binding": "CONTENT", "bucket_name": "jive-skill-sync-content" },
+    // Every synced file at its path, which the skill refinement workflow writes through Jive's object store. The deploy
+    // creates the queue below, and stops unless this bucket and a rule sending its changes there exist (`ci/deploy.ts`).
+    { "binding": "SKILLS", "bucket_name": "jive-skills" }
   ],
+  // A failed change is tried again an hour later, D1 being out of its daily allowance the likely cause (24 to 26 Dec 2026).
+  // The consumer gives up on its last try within the 24 hours Workers Free keeps a message (`queue` in src/index.ts), so
+  // the Queue's own retry limit is its maximum and never ends the tries first.
+  "queues": {
+    "consumers": [{ "queue": "jive-skills-changes", "retry_delay": 3600, "max_retries": 100 }]
+  },
   "routes": [
     { "pattern": "skill-sync.jive.sh", "custom_domain": true }
   ]

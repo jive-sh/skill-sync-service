@@ -51,6 +51,9 @@ const keyedRows = (db: Database) => db.query(`
   UNION ALL SELECT 'mcp_client_workflows', machine_key FROM mcp_client_workflows
   ORDER BY 1`).all() as { tab: string; key: string }[];
 
+/** The machine migration 0005 adds, which changes made straight to the skills bucket are recorded under. */
+const SKILLS_BUCKET_KEY = "bucket:jive-skills";
+
 const TOKEN = "alex-token";
 const BOX_TOKEN = "box-token";
 
@@ -101,7 +104,7 @@ test("every migration statement stays within D1's limits", () => {
 
 test("migration 0002 gives each machine an ID from the name the dashboard showed, and 0003 takes away the made-up ones", async () => {
   const db = await legacyDatabase();
-  const machines = db.query("SELECT key, id, needs_id FROM machines ORDER BY key").all() as { key: string; id: string; needs_id: number }[];
+  const machines = db.query(`SELECT key, id, needs_id FROM machines WHERE key <> '${SKILLS_BUCKET_KEY}' ORDER BY key`).all() as { key: string; id: string; needs_id: number }[];
   expect(machines.slice(0, 2)).toEqual([{ key: "legacy:alex", id: "panda", needs_id: 0 }, { key: "legacy:mini", id: "mac-mini", needs_id: 0 }]);
   // `old box` is not an ID, and `panda` is now alex's, so both got a numbered one, which nothing shows.
   expect(machines.slice(2).map((m) => ({ key: m.key, needs_id: m.needs_id })))
@@ -262,6 +265,14 @@ test("only the Jive key's own signature, made as jive-daemon makes it, verifies"
   expect(await verifyRetiredKeySignature({ key: retired.key, message: "m", signature: retiredKey().sign("m") })).toBe(false);
 });
 
+test("migration 0005 adds the skills bucket's machine, which no daemon can claim or start a session as", async () => {
+  const db = migratedDatabase();
+  expect(db.query(`SELECT id, needs_id FROM machines WHERE key = '${SKILLS_BUCKET_KEY}'`).all()).toEqual([{ id: "skill-refinement", needs_id: 0 }]);
+  expect(db.query(`SELECT count(*) AS n FROM device_tokens WHERE machine_key = '${SKILLS_BUCKET_KEY}'`).get()).toEqual({ n: 0 });
+  const refused = await createSignInRequest(post("/cli/sign-in-requests", { key: SKILLS_BUCKET_KEY }), envOf(db));
+  expect({ status: refused.status, body: await refused.json() }).toEqual({ status: 400, body: { error: "key must be this computer's Jive machine key, from jive-daemon" } });
+});
+
 test("the database keeps every ID unique and valid", () => {
   const db = migratedDatabase();
   db.run("INSERT INTO machines (key, id, created_at) VALUES ('k1', 'panda', 0)");
@@ -357,7 +368,7 @@ test("a known computer signs in again under its own ID", async () => {
   const claimed = await (await claimSignInRequest(post("/cli/sign-in-requests/claim",
     { claimSecret: opened.claimSecret, signature: mac.sign(signInClaimMessage(opened.claimSecret)) }), env)).json();
   expect(claimed).toMatchObject({ state: "approved", id: "panda" });
-  expect(db.query("SELECT key, id, needs_id FROM machines").all()).toEqual([{ key: mac.key, id: "panda", needs_id: 0 }]);
+  expect(db.query(`SELECT key, id, needs_id FROM machines WHERE key <> '${SKILLS_BUCKET_KEY}'`).all()).toEqual([{ key: mac.key, id: "panda", needs_id: 0 }]);
 });
 
 test("two new computers waiting for the same ID: the second claim is refused, not merged", async () => {
