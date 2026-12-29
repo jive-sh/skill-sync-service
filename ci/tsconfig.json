@@ -1,5 +1,13 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": { "types": ["bun"] },
-  "include": ["deploy.ts", "../test/deploy.test.ts", "../test/no-raw-sql.test.ts"]
+  "include": [
+    "pipeline-context.ts",
+    "build-plan.ts",
+    "deploy-plan.ts",
+    "deploy.ts",
+    "../test/cicd-plan.test.ts",
+    "../test/deploy.test.ts",
+    "../test/no-raw-sql.test.ts"
+  ]
 }
