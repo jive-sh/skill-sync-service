@@ -1021,6 +1021,9 @@ test.each(cases)(
 // A background tab asked for each computer's figures every 15 s all day, about 16,300 requests a day from one laptop
 // against the Worker's free allowance of 100,000 (jive-sh/skill-sync-service#3). The page's clock is Playwright's, so
 // intervals pass at once; hidden and shown are the Page Visibility API's state and event, set as a browser sets them.
+// The clock is paused before the page loads, so the page's time moves only when the test runs it on: left running, it
+// also moved with the runner's own time between steps, and a slow runner reached the next read early
+// (jive-sh/skill-sync-service#14).
 test("Skill refinement asks for figures every 15 s while visible, never while hidden, and at once when shown again", async () => {
   const INTERVAL = 15_000;
   const page = await Option.getOrThrow(maybeBrowser).newPage({ viewport: { width: 1280, height: 844 } });
@@ -1043,6 +1046,9 @@ test("Skill refinement asks for figures every 15 s while visible, never while hi
     }, state);
   try {
     await page.clock.install();
+    // A minute on, later than this test can run to, so the clock is never already past it. Nothing on the way to the
+    // first read waits on a timer, so the page loads with its clock paused.
+    await page.clock.pauseAt(Date.now() + 60_000);
     await serveDashboard(page, "graph", errors);
     const first = answered();
     await page.goto("https://skill-sync.test/#refinement");
