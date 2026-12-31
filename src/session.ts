@@ -1,6 +1,7 @@
+import { Option } from "effect";
 import { Query } from "effect-qb";
 import { firstRow, rows, sessions } from "./database";
-import type { Env } from "./env";
+import { devTokenOf, type Env } from "./env";
 import { sha256Hex } from "./util";
 
 /**
@@ -23,20 +24,22 @@ export async function createSession(env: Env): Promise<string> {
 }
 
 export async function hasSession(request: Request, env: Env): Promise<boolean> {
-  const token = readCookie(request);
-  if (token === undefined) return false;
+  const maybeToken = readCookie(request);
+  if (Option.isNone(maybeToken)) return false;
   // Local development only: `.dev.vars` sets DEV_TOKEN, a deployment never does.
-  if (env.DEV_TOKEN && token === env.DEV_TOKEN) return true;
-  const row = await firstRow(env.DB, Query.select({ expires_at: sessions.expires_at }).pipe(
-    Query.from(sessions), Query.where(Query.eq(sessions.token_hash, await sha256Hex(token)))));
-  return row !== undefined && row.expires_at > Date.now();
+  if (Option.contains(devTokenOf(env), maybeToken.value)) return true;
+  const maybeRow = await firstRow(
+    env.DB,
+    Query.select({ expires_at: sessions.expires_at }).pipe(Query.from(sessions), Query.where(Query.eq(sessions.token_hash, await sha256Hex(maybeToken.value)))),
+  );
+  return Option.exists(maybeRow, (row) => row.expires_at > Date.now());
 }
 
 /** Returns the cookie header that clears the session in the browser. */
 export async function endSession(request: Request, env: Env): Promise<string> {
-  const token = readCookie(request);
-  if (token !== undefined) {
-    await rows(env.DB, Query.delete(sessions).pipe(Query.where(Query.eq(sessions.token_hash, await sha256Hex(token)))));
+  const maybeToken = readCookie(request);
+  if (Option.isSome(maybeToken)) {
+    await rows(env.DB, Query.delete(sessions).pipe(Query.where(Query.eq(sessions.token_hash, await sha256Hex(maybeToken.value)))));
   }
   return cookie("", 0);
 }
@@ -45,22 +48,25 @@ export async function endSession(request: Request, env: Env): Promise<string> {
 export const devSessionCookie = (token: string): string => cookie(token, SESSION_MS / 1000);
 
 export function randomToken(): string {
-  return [...crypto.getRandomValues(new Uint8Array(32))]
-    .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [...crypto.getRandomValues(new Uint8Array(32))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function cookie(value: string, maxAgeSeconds: number): string {
   return `${COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeSeconds}`;
 }
 
-export const readDeviceToken = (request: Request): string | undefined =>
-  request.headers.get("authorization")?.replace(/^Bearer /, "");
+export const readDeviceToken = (request: Request): Option.Option<string> =>
+  Option.map(Option.fromNullOr(request.headers.get("authorization")), (header) => header.replace(/^Bearer /, ""));
 
-export function readCookie(request: Request): string | undefined {
-  const header = request.headers.get("cookie") ?? "";
+export function readCookie(request: Request): Option.Option<string> {
+  const header = Option.getOrElse(Option.fromNullOr(request.headers.get("cookie")), () => "");
   for (const part of header.split(";")) {
-    const [name, ...rest] = part.trim().split("=");
-    if (name === COOKIE) return rest.join("=") || undefined;
+    const pieces = part.trim().split("=");
+    const maybeName = Option.fromUndefinedOr(pieces[0]);
+    if (Option.contains(maybeName, COOKIE)) {
+      const value = pieces.slice(1).join("=");
+      return value.length > 0 ? Option.some(value) : Option.none();
+    }
   }
-  return undefined;
+  return Option.none();
 }

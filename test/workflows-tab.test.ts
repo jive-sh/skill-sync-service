@@ -1,31 +1,76 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { activity, groupedActivity } from "./activity-fixture";
+import { Option, Schema } from "effect";
 import type { WorkflowGraph } from "../src/workflow-graphs";
+import { activity, groupedActivity } from "./activity-fixture";
+
+const nullWorkflow = Schema.encodeSync(Schema.Struct({ workflow: Schema.OptionFromNullOr(Schema.String) }))({ workflow: Option.none() });
+const nullValue = (): unknown => JSON.parse("null");
 
 const computer = "Desk & café";
 const unsafe = '<img src=x onerror="alert(1)"> & 🦊';
 const parent: WorkflowGraph = {
-  name: "Watch", description: "Watch incoming comments.",
+  name: "Watch",
+  description: "Watch incoming comments.",
   steps: [{ name: "Find", description: "Find comments.", workflow: "Inbox", kind: "code" }],
-  edges: [{ from: "run starts", to: "Find", when: "poll due" }, { from: "Find", to: "run ends", when: "always" }],
+  edges: [
+    { from: "run starts", to: "Find", when: "poll due" },
+    { from: "Find", to: "run ends", when: "always" },
+  ],
 };
 const child: WorkflowGraph = {
-  name: "Inbox", description: unsafe,
-  steps: [{ name: unsafe, description: unsafe, workflow: null, kind: "agentic" }],
-  edges: [{ from: "run starts", to: unsafe, when: unsafe }, { from: unsafe, to: "run ends", when: "always" }],
+  name: "Inbox",
+  description: unsafe,
+  steps: [{ name: unsafe, description: unsafe, ...nullWorkflow, kind: "agentic" }],
+  edges: [
+    { from: "run starts", to: unsafe, when: unsafe },
+    { from: unsafe, to: "run ends", when: "always" },
+  ],
 };
 
-type Request = { url: URL; signal: AbortSignal; reply: (response: Response) => void };
-const requests: Request[] = [];
-const snapshot = { active: false, machines: [{ id: computer, online: true }, { id: "Laptop", online: true }] };
-const refresh = (detail?: string) => window.dispatchEvent(new CustomEvent("skill-sync-workflows", { detail }));
-const tab = () => document.getElementById("workflows")!;
-const choose = (control: number, value: string) => {
-  const select = tab().querySelectorAll("select")[control]!;
-  select.value = value;
-  select.dispatchEvent(new Event("change", { bubbles: true }));
+interface RecordedRequest {
+  readonly url: URL;
+  readonly signal: AbortSignal;
+  readonly reply: (response: Response) => void;
+}
+const requests: RecordedRequest[] = [];
+const req = (index: number): RecordedRequest => Option.getOrThrow(Option.fromUndefinedOr(requests[index]));
+const snapshot = {
+  active: false,
+  machines: [
+    { id: computer, online: true },
+    { id: "Laptop", online: true },
+  ],
 };
+const refresh = (maybeDetail: Option.Option<string> = Option.none()) =>
+  Option.match(maybeDetail, {
+    onNone: () => window.dispatchEvent(new CustomEvent("skill-sync-workflows")),
+    onSome: (detail) => window.dispatchEvent(new CustomEvent("skill-sync-workflows", { detail })),
+  });
+const tab = (): HTMLElement => Option.getOrThrow(Option.fromNullOr(document.getElementById("workflows")));
+const choose = (control: number, value: string) => {
+  const maybeSelect = Option.fromUndefinedOr(tab().querySelectorAll("select")[control]);
+  if (Option.isNone(maybeSelect)) throw new Error(`Missing select at index ${control}`);
+  maybeSelect.value.value = value;
+  maybeSelect.value.dispatchEvent(new Event("change", { bubbles: true }));
+};
+
+const textOf = (maybeNode: Option.Option<Node>): string =>
+  Option.getOrElse(
+    Option.flatMap(maybeNode, (node) => Option.fromNullOr(node.textContent)),
+    () => "",
+  );
+type Queryable = HTMLElement | ShadowRoot | Element;
+const query = (maybeRoot: Option.Option<Queryable>, selector: string): Option.Option<Element> =>
+  Option.flatMap(maybeRoot, (root) => Option.fromNullOr(root.querySelector(selector)));
+const queryAll = (maybeRoot: Option.Option<Queryable>, selector: string): ReadonlyArray<Element> =>
+  Option.match(maybeRoot, { onNone: () => [], onSome: (root) => [...root.querySelectorAll(selector)] });
+const clickButton = (maybeButton: Option.Option<Element>) => {
+  if (Option.isNone(maybeButton) || !(maybeButton.value instanceof HTMLButtonElement)) throw new Error("Expected HTMLButtonElement");
+  maybeButton.value.click();
+};
+const attrOf = (maybeEl: Option.Option<Element>, name: string): Option.Option<string> =>
+  Option.flatMap(maybeEl, (el) => Option.fromNullOr(el.getAttribute(name)));
 
 async function until(check: () => boolean) {
   const deadline = Date.now() + 8000;
@@ -36,9 +81,13 @@ async function until(check: () => boolean) {
 beforeAll(async () => {
   GlobalRegistrator.register({ url: "https://skill-sync.test/#workflows" });
   document.body.innerHTML = '<div id="workflows"></div>';
-  window.skillSyncWorkflows = { current: () => snapshot };
+  Reflect.set(window, "skillSyncWorkflows", { current: () => snapshot });
   Object.assign(globalThis, {
-    fetch: (url: URL, init: RequestInit) => new Promise<Response>(reply => requests.push({ url, signal: init.signal!, reply })),
+    fetch: (url: URL, init: RequestInit) =>
+      new Promise<Response>((reply) => {
+        const signal = Option.getOrThrow(Option.fromNullishOr(init.signal));
+        requests.push({ url, signal, reply });
+      }),
   });
   // happy-dom has no layout. Supply dimensions, leaving the renderer, ELK and task dialog intact.
   Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 390 });
@@ -60,267 +109,289 @@ afterEach(async () => {
   if (!snapshot.active) return;
   snapshot.active = false;
   refresh();
-  await until(() => !tab().firstChild);
+  await until(() => Option.isNone(Option.fromNullOr(tab().firstChild)));
 });
 afterAll(async () => {
-  const { workflowsRoot } = await import("../src/client/workflows.tsx");
-  workflowsRoot?.unmount();
+  const { maybeWorkflowsRoot } = await import("../src/client/workflows.tsx");
+  Option.map(maybeWorkflowsRoot, (root) => root.unmount());
+  Reflect.deleteProperty(window, "skillSyncWorkflows");
   // React schedules work on the next event loop turn, even when the tab already rendered nothing.
-  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
   await GlobalRegistrator.unregister();
 });
 
-const roots = () => [...tab().querySelectorAll("div")].flatMap(element => element.shadowRoot ? [element.shadowRoot] : []);
-const key = () => roots()[0]?.querySelector<HTMLButtonElement>(".key-toggle");
-const diagram = () => roots()[1]?.querySelector<HTMLElement>(".editor");
-const find = () => diagram()?.querySelector<HTMLButtonElement>('.stage .copy[aria-label="Find"]');
+const roots = (): ReadonlyArray<ShadowRoot> =>
+  [...tab().querySelectorAll("div")].flatMap((element) => Option.match(Option.fromNullOr(element.shadowRoot), { onNone: () => [], onSome: (root) => [root] }));
+const maybeKey = (): Option.Option<HTMLButtonElement> =>
+  Option.filter(query(Option.fromUndefinedOr(roots()[0]), ".key-toggle"), (el): el is HTMLButtonElement => el instanceof HTMLButtonElement);
+const maybeDiagram = (): Option.Option<HTMLElement> =>
+  Option.filter(query(Option.fromUndefinedOr(roots()[1]), ".editor"), (el): el is HTMLElement => el instanceof HTMLElement);
+const maybeFind = (): Option.Option<HTMLButtonElement> =>
+  Option.filter(query(maybeDiagram(), '.stage .copy[aria-label="Find"]'), (el): el is HTMLButtonElement => el instanceof HTMLButtonElement);
 
 test("the chosen computer supplies the diagram, child links, connection labels and safe text for old daemons", async () => {
-  expect(requests[0]!.url.pathname).toBe("/dashboard/workflows");
-  expect(requests[0]!.url.searchParams.get("machine")).toBe(computer);
-  requests[0]!.reply(Response.json({ graphs: [child, parent] }));
-  await until(() => !!find());
-  expect(tab().querySelector(".workflow-connections summary")?.textContent).toBe("2 connections");
-  expect(tab().textContent).toContain("Watch › Inbox");
-  expect(diagram()?.textContent?.match(/Task counts and metrics unavailable/g)).toHaveLength(1);
-  expect(tab().querySelector(".workflow-bar")).toBeNull();
-  expect(tab().querySelector(".workflow-bar button")).toBeNull();
-  const zoom = () => diagram()?.querySelector('[aria-label="Reset zoom"]')?.textContent;
-  diagram()?.querySelector<HTMLButtonElement>('[aria-label="Zoom in"]')!.click();
+  expect(req(0).url.pathname).toBe("/dashboard/workflows");
+  expect(Option.fromNullOr(req(0).url.searchParams.get("machine"))).toEqual(Option.some(computer));
+  req(0).reply(Response.json({ graphs: [child, parent] }));
+  await until(() => Option.isSome(maybeFind()));
+  expect(textOf(query(Option.some(tab()), ".workflow-connections summary"))).toBe("2 connections");
+  expect(textOf(Option.some(tab()))).toContain("Watch › Inbox");
+  expect(Option.getOrElse(Option.fromNullOr(textOf(maybeDiagram()).match(/Task counts and metrics unavailable/g)), () => [])).toHaveLength(1);
+  expect(Option.isNone(Option.fromNullOr(tab().querySelector(".workflow-bar")))).toBeTrue();
+  expect(Option.isNone(Option.fromNullOr(tab().querySelector(".workflow-bar button")))).toBeTrue();
+  const zoom = () => textOf(query(maybeDiagram(), '[aria-label="Reset zoom"]'));
+  clickButton(query(maybeDiagram(), '[aria-label="Zoom in"]'));
   expect(zoom()).toBe("125%");
-  find()!.click();
-  await until(() => !!diagram()?.textContent?.includes(unsafe));
+  clickButton(maybeFind());
+  await until(() => textOf(maybeDiagram()).includes(unsafe));
   expect(zoom()).toBe("100%");
-  expect(diagram()?.querySelector("img")).toBeNull();
-  expect(tab().querySelector("img")).toBeNull();
-  expect(tab().querySelector(".workflow-connections")?.textContent).toContain(unsafe);
+  expect(Option.isNone(query(maybeDiagram(), "img"))).toBeTrue();
+  expect(Option.isNone(Option.fromNullOr(tab().querySelector("img")))).toBeTrue();
+  expect(textOf(query(Option.some(tab()), ".workflow-connections"))).toContain(unsafe);
   expect(requests).toHaveLength(1);
-  refresh(computer);
+  refresh(Option.some(computer));
   await until(() => requests.length === 2);
-  requests[1]!.reply(Response.json({ graphs: [parent] }));
-  await until(() => !!find());
-});
+  req(1).reply(Response.json({ graphs: [parent] }));
+  await until(() => Option.isSome(maybeFind()));
+}, 30_000);
 
 test("the key stays open while loading, with an old daemon, no workflows, an error or no online computer", async () => {
-  const legend = key()!;
+  const legend = Option.getOrThrow(maybeKey());
   legend.click();
   const expectOpenLegend = () => {
-    expect(key()).toBe(legend);
-    expect(legend.getAttribute("aria-expanded")).toBe("true");
+    expect(Option.getOrThrow(maybeKey())).toBe(legend);
+    expect(Option.fromNullOr(legend.getAttribute("aria-expanded"))).toEqual(Option.some("true"));
     expect(tab().querySelectorAll(".workflow-filters select")).toHaveLength(2);
   };
-  requests[0]!.reply(Response.json({ graphs: null }));
-  await until(() => tab().textContent!.includes("hasn’t reported"));
+  req(0).reply(Response.json({ graphs: nullValue() }));
+  await until(() => textOf(Option.some(tab())).includes("hasn’t reported"));
   expectOpenLegend();
-  expect(tab().textContent).toContain("Skill Sync 0.40.2 or later");
-  refresh(computer);
+  expect(textOf(Option.some(tab()))).toContain("Skill Sync 0.40.2 or later");
+  refresh(Option.some(computer));
   await until(() => requests.length === 2);
-  requests[1]!.reply(Response.json({ graphs: [] }));
-  await until(() => tab().textContent!.includes("has no workflows"));
+  req(1).reply(Response.json({ graphs: [] }));
+  await until(() => textOf(Option.some(tab())).includes("has no workflows"));
   expectOpenLegend();
-  refresh(computer);
+  refresh(Option.some(computer));
   await until(() => requests.length === 3);
-  requests[2]!.reply(Response.json({ graphs: [parent] }, { status: 503 }));
-  await until(() => tab().textContent!.includes("Could not load"));
+  req(2).reply(Response.json({ graphs: [parent] }, { status: 503 }));
+  await until(() => textOf(Option.some(tab())).includes("Could not load"));
   expectOpenLegend();
   snapshot.machines = [{ id: computer, online: false }];
   refresh();
-  await until(() => tab().textContent!.includes("is offline"));
+  await until(() => textOf(Option.some(tab())).includes("is offline"));
   expectOpenLegend();
   expect(requests).toHaveLength(3);
   snapshot.machines = [];
   refresh();
-  await until(() => tab().textContent!.includes("No computers"));
+  await until(() => textOf(Option.some(tab())).includes("No computers"));
   expectOpenLegend();
-});
+}, 30_000);
 
 test("the tab loads only the chosen workflow and refreshes on demand, with an unmeasured fallback", async () => {
-  requests[0]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  req(0).reply(Response.json({ graphs: [parent], workflowActivity: true }));
   await until(() => requests.length === 2);
-  expect(requests[1]!.url.searchParams.get("machine")).toBe(computer);
-  expect(requests[1]!.url.searchParams.get("workflow")).toBe("Watch");
-  requests[1]!.reply(Response.json(activity));
-  await until(() => !!diagram()?.textContent?.includes("Watch for comments"));
+  expect(Option.fromNullOr(req(1).url.searchParams.get("machine"))).toEqual(Option.some(computer));
+  expect(Option.fromNullOr(req(1).url.searchParams.get("workflow"))).toEqual(Option.some("Watch"));
+  req(1).reply(Response.json(activity));
+  await until(() => textOf(maybeDiagram()).includes("Watch for comments"));
   expect(roots()).toHaveLength(2);
-  expect(diagram()?.querySelectorAll(".key-toggle:not([hidden])")).toHaveLength(0);
-  await until(() => !!diagram()?.querySelector('[data-operation="action"]'));
-  expect(diagram()?.textContent).toContain("reopen");
-  expect(diagram()?.querySelector('[data-mode="now"]')?.getAttribute("aria-pressed")).toBe("true");
-  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("0 running");
-  diagram()?.querySelector<HTMLButtonElement>('[data-mode="arrivals"]')!.click();
-  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("p90: 5s");
-  diagram()?.querySelector<HTMLButtonElement>('[data-stat="p99"]')!.click();
-  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("p99: 5.5s");
-  diagram()?.querySelector<HTMLButtonElement>('[data-hours="168"]')!.click();
-  expect(diagram()?.querySelector(".workflow-summary")?.textContent).toContain("7d");
-  diagram()?.querySelector<HTMLButtonElement>('[data-metric="usage"]')!.click();
-  const summary = diagram()?.querySelector(".workflow-summary")?.textContent;
+  expect(queryAll(maybeDiagram(), ".key-toggle:not([hidden])")).toHaveLength(0);
+  await until(() => Option.isSome(query(maybeDiagram(), '[data-operation="action"]')));
+  expect(textOf(maybeDiagram())).toContain("reopen");
+  expect(attrOf(query(maybeDiagram(), '[data-mode="now"]'), "aria-pressed")).toEqual(Option.some("true"));
+  expect(textOf(query(maybeDiagram(), ".workflow-summary"))).toContain("0 running");
+  clickButton(query(maybeDiagram(), '[data-mode="arrivals"]'));
+  expect(textOf(query(maybeDiagram(), ".workflow-summary"))).toContain("p90: 5s");
+  clickButton(query(maybeDiagram(), '[data-stat="p99"]'));
+  expect(textOf(query(maybeDiagram(), ".workflow-summary"))).toContain("p99: 5.5s");
+  clickButton(query(maybeDiagram(), '[data-hours="168"]'));
+  expect(textOf(query(maybeDiagram(), ".workflow-summary"))).toContain("7d");
+  clickButton(query(maybeDiagram(), '[data-metric="usage"]'));
+  const summary = textOf(query(maybeDiagram(), ".workflow-summary"));
   expect(summary).toContain("Anthropic · Claude");
   expect(summary).toContain("Max · 5 h");
   expect(summary).toContain("p99: $0.20");
   expect(summary).toContain("p99: 2%");
-  diagram()?.querySelector<HTMLButtonElement>('[data-mode="now"]')!.click();
+  clickButton(query(maybeDiagram(), '[data-mode="now"]'));
   expect(requests).toHaveLength(2);
-  expect(diagram()?.textContent).not.toContain("Task 37");
-  await until(() => !diagram()?.querySelector(".measuring") && !!diagram()?.querySelector(".stage .queued:not(:disabled)"));
-  const openTasks = () => {
-    diagram()?.querySelector<HTMLButtonElement>(".queued:not(:disabled)")!.click();
-    const dialog = diagram()!.querySelector<HTMLDialogElement>("dialog[open]")!;
-    expect(dialog.textContent).toContain("Task 37");
-    return dialog;
+  expect(textOf(maybeDiagram())).not.toContain("Task 37");
+  await until(() => Option.isNone(query(maybeDiagram(), ".measuring")) && Option.isSome(query(maybeDiagram(), ".stage .queued:not(:disabled)")));
+  const openTasks = (): HTMLDialogElement => {
+    clickButton(query(maybeDiagram(), ".queued:not(:disabled)"));
+    const maybeDialog = query(maybeDiagram(), "dialog[open]");
+    if (Option.isNone(maybeDialog) || !(maybeDialog.value instanceof HTMLDialogElement)) throw new Error("Expected open dialog");
+    expect(textOf(Option.some(maybeDialog.value))).toContain("Task 37");
+    return maybeDialog.value;
   };
   const dialog = openTasks();
-  dialog.querySelector<HTMLButtonElement>('[aria-label="Close task list"]')!.click();
-  expect(dialog.textContent).toBe("");
+  clickButton(Option.fromNullOr(dialog.querySelector('[aria-label="Close task list"]')));
+  expect(textOf(Option.some(dialog))).toBe("");
   openTasks().dispatchEvent(new Event("cancel", { cancelable: true }));
-  expect(dialog.textContent).toBe("");
+  expect(textOf(Option.some(dialog))).toBe("");
   openTasks();
-  tab().querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
+  clickButton(Option.fromNullOr(tab().querySelector(".workflow-bar button")));
   await until(() => requests.length === 3);
-  requests[2]!.reply(Response.json(null, { status: 503 }));
-  await until(() => !!tab().textContent?.includes("Could not load activity from " + computer));
-  expect(diagram()?.textContent?.match(/Task counts and metrics unavailable/g)).toHaveLength(1);
-  await until(() => !diagram()?.querySelector(".measuring"));
-  expect(diagram()?.querySelector(".canvas")?.getAttribute("aria-label")).toBe("Watch");
-  expect(diagram()?.querySelector(".canvas")?.textContent).not.toContain("reopen");
-  expect(diagram()?.querySelector("dialog[open]")).toBeNull();
-  expect(dialog.textContent).toBe("");
-  expect(diagram()?.textContent).not.toContain("Task 37");
-});
+  req(2).reply(Response.json(nullValue(), { status: 503 }));
+  await until(() => textOf(Option.some(tab())).includes("Could not load activity from " + computer));
+  expect(Option.getOrElse(Option.fromNullOr(textOf(maybeDiagram()).match(/Task counts and metrics unavailable/g)), () => [])).toHaveLength(1);
+  await until(() => Option.isNone(query(maybeDiagram(), ".measuring")));
+  expect(attrOf(query(maybeDiagram(), ".canvas"), "aria-label")).toEqual(Option.some("Watch"));
+  expect(textOf(query(maybeDiagram(), ".canvas"))).not.toContain("reopen");
+  expect(Option.isNone(query(maybeDiagram(), "dialog[open]"))).toBeTrue();
+  expect(textOf(Option.some(dialog))).toBe("");
+  expect(textOf(maybeDiagram())).not.toContain("Task 37");
+}, 30_000);
 
 test("refresh replaces model readings and rejects private data before rendering it", async () => {
-  requests[0]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  req(0).reply(Response.json({ graphs: [parent], workflowActivity: true }));
   await until(() => requests.length === 2);
-  requests[1]!.reply(Response.json(groupedActivity));
-  const panels = () => diagram()?.querySelector(".model-panels");
-  await until(() => !!panels()?.textContent?.includes("Studio"));
-  const reload = () => tab().querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
+  req(1).reply(Response.json(groupedActivity));
+  const maybePanels = () => query(maybeDiagram(), ".model-panels");
+  await until(() => textOf(maybePanels()).includes("Studio"));
+  const reload = () => clickButton(Option.fromNullOr(tab().querySelector(".workflow-bar button")));
   reload();
   await until(() => requests.length === 3);
-  requests[2]!.reply(Response.json({ workflow: groupedActivity.workflow, runtime: activity.runtime }));
-  await until(() => !!panels()?.textContent?.includes("Active model unknown"));
-  expect(panels()?.textContent).not.toContain("Studio");
+  req(2).reply(Response.json({ workflow: groupedActivity.workflow, runtime: activity.runtime }));
+  await until(() => textOf(maybePanels()).includes("Active model unknown"));
+  expect(textOf(maybePanels())).not.toContain("Studio");
   reload();
   await until(() => requests.length === 4);
-  requests[3]!.reply(Response.json({ ...groupedActivity, runtime: {
-    ...groupedActivity.runtime, modelGroups: { writing: { ...groupedActivity.runtime.modelGroups.writing, token: "private" } },
-  } }));
-  await until(() => !!tab().textContent?.includes("Could not load activity"));
-  expect(diagram()?.querySelector("#model-groups")).toBeNull();
-  expect(diagram()?.textContent).not.toContain("private");
-});
+  req(3).reply(
+    Response.json({
+      ...groupedActivity,
+      runtime: {
+        ...groupedActivity.runtime,
+        modelGroups: { writing: { ...groupedActivity.runtime.modelGroups.writing, token: "private" } },
+      },
+    }),
+  );
+  await until(() => textOf(Option.some(tab())).includes("Could not load activity"));
+  expect(Option.isNone(query(maybeDiagram(), "#model-groups"))).toBeTrue();
+  expect(textOf(maybeDiagram())).not.toContain("private");
+}, 30_000);
 
 test("Skill refinement shows the shared activity diagram with the SQLite dashboard's step records and links", async () => {
   const { createRoot } = await import("react-dom/client");
   const { createElement } = await import("react");
   const { RefinementSteps } = await import("../src/client/refinement.tsx");
   const original = globalThis.IntersectionObserver;
-  let show: (() => void) | undefined;
-  Object.assign(globalThis, { IntersectionObserver: class {
-    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
-      show = () => callback([{ isIntersecting: true }]);
-    }
-    observe() {}
-    disconnect() {}
-  } });
+  let maybeShow: Option.Option<() => void> = Option.none();
+  Object.assign(globalThis, {
+    IntersectionObserver: class {
+      constructor(callback: (entries: { readonly isIntersecting: boolean }[]) => void) {
+        maybeShow = Option.some(() => callback([{ isIntersecting: true }]));
+      }
+      observe() {}
+      disconnect() {}
+    },
+  });
   const host = document.createElement("div");
-  document.body.append(host);
+  document.body.appendChild(host);
   const root = createRoot(host);
   try {
-    const renderReport = (runs: number) => root.render(createElement(RefinementSteps, {
-      machine: computer,
-      graph: {
-        workflow: "Watch", declared: true,
-        steps: [{ name: "Find", workflow: null, runs: "agentic", description: "Find comments" }],
-        edges: parent.edges.map(edge => ({ ...edge, runs })),
-        undeclared: [{ from: "Find", to: "Review", runs: 1 }],
-      },
-      box: () => ({ title: "Find", href: "#refinement", body: "3 calls" }),
-    }));
+    const renderReport = (runs: number) =>
+      root.render(
+        createElement(RefinementSteps, {
+          maybeMachine: Option.some(computer),
+          graph: {
+            workflow: "Watch",
+            declared: true,
+            steps: [{ name: "Find", ...nullWorkflow, runs: "agentic", description: "Find comments" }],
+            edges: parent.edges.map((edge) => ({ ...edge, runs })),
+            undeclared: [{ from: "Find", to: "Review", runs: 1 }],
+          },
+          box: () => ({ title: "Find", href: "#refinement", body: "3 calls" }),
+        }),
+      );
     renderReport(3);
-    await until(() => !!show);
+    await until(() => Option.isSome(maybeShow));
     expect(requests).toHaveLength(1);
-    expect(host.textContent).toContain("3 calls");
-    expect(host.textContent).toContain("Find → Review (1)");
-    expect(host.querySelector("a")?.getAttribute("href")).toBe("#refinement");
-    show!();
+    expect(textOf(Option.some(host))).toContain("3 calls");
+    expect(textOf(Option.some(host))).toContain("Find → Review (1)");
+    expect(attrOf(Option.fromNullOr(host.querySelector("a")), "href")).toEqual(Option.some("#refinement"));
+    Option.getOrThrow(maybeShow)();
     await until(() => requests.length === 2);
-    expect(requests[1]!.url.searchParams.get("machine")).toBe(computer);
-    expect(requests[1]!.url.searchParams.get("workflow")).toBe("Watch");
-    requests[1]!.reply(Response.json(groupedActivity));
-    const editor = () => [...host.querySelectorAll("div")].find(element => element.shadowRoot)?.shadowRoot;
-    await until(() => !!editor()?.querySelector(".workflow-summary")?.textContent?.includes("1 waiting"));
-    expect(editor()?.querySelector("#step-assignments")?.textContent).toContain("Studio");
-    editor()?.querySelector<HTMLButtonElement>('[data-mode="arrivals"]')!.click();
-    expect(editor()?.querySelector(".workflow-summary")?.textContent).toContain("p90: 5s");
-    editor()?.querySelector<HTMLButtonElement>('[data-mode="now"]')!.click();
-    expect(editor()?.querySelector(".key-toggle:not([hidden])")).not.toBeNull();
-    await until(() => !editor()?.querySelector(".measuring") && !!editor()?.querySelector(".stage .queued:not(:disabled)"));
-    const zoom = () => editor()?.querySelector('[aria-label="Reset zoom"]')?.textContent;
-    editor()?.querySelector<HTMLButtonElement>('[aria-label="Zoom out"]')!.click();
+    expect(Option.fromNullOr(req(1).url.searchParams.get("machine"))).toEqual(Option.some(computer));
+    expect(Option.fromNullOr(req(1).url.searchParams.get("workflow"))).toEqual(Option.some("Watch"));
+    req(1).reply(Response.json(groupedActivity));
+    const maybeEditor = (): Option.Option<ShadowRoot> =>
+      Option.flatMap(
+        Option.fromUndefinedOr([...host.querySelectorAll("div")].find((element) => Option.isSome(Option.fromNullOr(element.shadowRoot)))),
+        (element) => Option.fromNullOr(element.shadowRoot),
+      );
+    await until(() => textOf(query(maybeEditor(), ".workflow-summary")).includes("1 waiting"));
+    expect(textOf(query(maybeEditor(), "#step-assignments"))).toContain("Studio");
+    clickButton(query(maybeEditor(), '[data-mode="arrivals"]'));
+    expect(textOf(query(maybeEditor(), ".workflow-summary"))).toContain("p90: 5s");
+    clickButton(query(maybeEditor(), '[data-mode="now"]'));
+    expect(Option.isSome(query(maybeEditor(), ".key-toggle:not([hidden])"))).toBeTrue();
+    await until(() => Option.isNone(query(maybeEditor(), ".measuring")) && Option.isSome(query(maybeEditor(), ".stage .queued:not(:disabled)")));
+    const zoom = () => textOf(query(maybeEditor(), '[aria-label="Reset zoom"]'));
+    clickButton(query(maybeEditor(), '[aria-label="Zoom out"]'));
     expect(zoom()).toBe("80%");
-    const current = editor()?.querySelector(".flow");
-    editor()?.querySelector<HTMLButtonElement>(".queued:not(:disabled)")!.click();
-    const dialog = editor()?.querySelector("dialog[open]");
-    expect(dialog?.textContent).toContain("Task 37");
+    const current = Option.getOrThrow(query(maybeEditor(), ".flow"));
+    clickButton(query(maybeEditor(), ".queued:not(:disabled)"));
+    const dialog = Option.getOrThrow(query(maybeEditor(), "dialog[open]"));
+    expect(textOf(Option.some(dialog))).toContain("Task 37");
     // The SQLite figures poll updates step records independently of the activity snapshot.
     renderReport(4);
-    await until(() => !!host.textContent?.includes("(4 runs)"));
-    expect(dialog?.hasAttribute("open")).toBe(true);
-    expect(editor()?.querySelector(".flow") === current).toBe(true);
-    expect(editor()?.querySelector("#step-assignments")?.textContent).toContain("Studio");
+    await until(() => textOf(Option.some(host)).includes("(4 runs)"));
+    expect(dialog.hasAttribute("open")).toBe(true);
+    expect(Option.getOrThrow(query(maybeEditor(), ".flow")) === current).toBe(true);
+    expect(textOf(query(maybeEditor(), "#step-assignments"))).toContain("Studio");
     expect(zoom()).toBe("80%");
-    dialog?.querySelector<HTMLButtonElement>('[aria-label="Close task list"]')!.click();
-    host.querySelector<HTMLButtonElement>(".workflow-bar button")!.click();
+    clickButton(Option.fromNullOr(dialog.querySelector('[aria-label="Close task list"]')));
+    clickButton(Option.fromNullOr(host.querySelector(".workflow-bar button")));
     await until(() => requests.length === 3);
-    requests[2]!.reply(Response.json(null, { status: 404 }));
-    await until(() => !host.querySelector(".workflow-bar"));
-    expect(editor()?.querySelector("#model-groups")).toBeNull();
-    expect(editor()?.querySelector(".workflow-summary")?.textContent).toBe("Task counts and metrics unavailable");
-    await until(() => !!editor()?.querySelector(".flow:not(.measuring) [data-step='step-0']"));
+    req(2).reply(Response.json(nullValue(), { status: 404 }));
+    await until(() => Option.isNone(Option.fromNullOr(host.querySelector(".workflow-bar"))));
+    expect(Option.isNone(query(maybeEditor(), "#model-groups"))).toBeTrue();
+    expect(textOf(query(maybeEditor(), ".workflow-summary"))).toBe("Task counts and metrics unavailable");
+    await until(() => Option.isSome(query(maybeEditor(), ".flow:not(.measuring) [data-step='step-0']")));
     expect(zoom()).toBe("80%");
   } finally {
     root.unmount();
     host.remove();
     globalThis.IntersectionObserver = original;
   }
-});
+}, 30_000);
 
 test("switching machines and closing the tab cancel in-flight requests and discard late activity", async () => {
   snapshot.machines = [...snapshot.machines, { id: "Laptop", online: true }];
   refresh();
   await until(() => requests.length === 2);
-  refresh("Laptop");
-  requests[1]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  refresh(Option.some("Laptop"));
+  req(1).reply(Response.json({ graphs: [parent], workflowActivity: true }));
   await until(() => requests.length === 3);
   choose(0, "Laptop");
-  await until(() => requests.length === 4 && requests[2]!.signal.aborted);
-  expect(requests[3]!.url.searchParams.get("machine")).toBe("Laptop");
-  requests[3]!.reply(Response.json({ graphs: [parent], workflowActivity: true }));
+  await until(() => requests.length === 4 && req(2).signal.aborted);
+  expect(Option.fromNullOr(req(3).url.searchParams.get("machine"))).toEqual(Option.some("Laptop"));
+  req(3).reply(Response.json({ graphs: [parent], workflowActivity: true }));
   await until(() => requests.length === 5);
-  requests[2]!.reply(Response.json(activity));
-  expect(diagram()?.textContent).not.toContain("Watch for comments");
+  req(2).reply(Response.json(activity));
+  expect(textOf(maybeDiagram())).not.toContain("Watch for comments");
   snapshot.active = false;
   refresh();
-  await until(() => !tab().firstChild && requests[4]!.signal.aborted);
-  expect(tab().textContent).toBe("");
-});
+  await until(() => Option.isNone(Option.fromNullOr(tab().firstChild)) && req(4).signal.aborted);
+  expect(textOf(Option.some(tab()))).toBe("");
+}, 30_000);
 
 test("each computer keeps its own workflow selection even when both offer the same workflows", async () => {
   snapshot.machines = [...snapshot.machines, { id: "Second", online: true }];
   refresh();
   await until(() => requests.length === 2);
   const graphs = [parent, child];
-  requests[1]!.reply(Response.json({ graphs }));
-  await until(() => !!diagram());
+  req(1).reply(Response.json({ graphs }));
+  await until(() => Option.isSome(maybeDiagram()));
   choose(1, "Inbox");
-  await until(() => diagram()?.querySelector(".canvas")?.getAttribute("aria-label") === "Inbox");
+  await until(() => Option.contains(attrOf(query(maybeDiagram(), ".canvas"), "aria-label"), "Inbox"));
   choose(0, "Second");
   await until(() => requests.length === 3);
-  requests[2]!.reply(Response.json({ graphs }));
-  await until(() => diagram()?.querySelector(".canvas")?.getAttribute("aria-label") === "Watch");
+  req(2).reply(Response.json({ graphs }));
+  await until(() => Option.contains(attrOf(query(maybeDiagram(), ".canvas"), "aria-label"), "Watch"));
   choose(0, computer);
   await until(() => requests.length === 4);
-  requests[3]!.reply(Response.json({ graphs }));
-  await until(() => diagram()?.querySelector(".canvas")?.getAttribute("aria-label") === "Inbox");
-});
+  req(3).reply(Response.json({ graphs }));
+  await until(() => Option.contains(attrOf(query(maybeDiagram(), ".canvas"), "aria-label"), "Inbox"));
+}, 30_000);

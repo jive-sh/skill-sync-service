@@ -7,6 +7,7 @@
  * WebSocket APIs directly, so there is no client library to ship or keep current.
  */
 
+import { Option } from "effect";
 import { discordInviteLink } from "@jive-sh/skill-sync";
 
 /** The package sets the permissions. Each bot's application ID arrives later, over the dashboard socket. */
@@ -71,20 +72,21 @@ const signIn = async (request) => {
 `;
 
 /** `claimed` is read from the database, so the page cannot tell you registration is open when it is shut. */
-export const registerPage = (claimed: boolean): Response => claimed
-  ? shell(
-      "Already claimed",
-      `<h1>Already claimed</h1>
+export const registerPage = (claimed: boolean): Response =>
+  claimed
+    ? shell(
+        "Already claimed",
+        `<h1>Already claimed</h1>
        <p>A passkey is registered, so registration is closed. Run <code>skill-sync login</code> to
        authorise this machine.</p>`,
-      "",
-    )
-  : shell(
-  "Register a passkey",
-  `<h1>Claim skill sync</h1>
+        "",
+      )
+    : shell(
+        "Register a passkey",
+        `<h1>Claim skill sync</h1>
    <p>No passkey is registered yet. Creating one here claims this service; registration then closes.</p>
    <button id="go">Create passkey</button><p id="status"></p>`,
-  `${CODEC}
+        `${CODEC}
 document.getElementById("go").onclick = async () => {
   try {
     say("Requesting options…");
@@ -111,21 +113,24 @@ document.getElementById("go").onclick = async () => {
     say(verified.ok ? "Registered. You can close this tab and run skill-sync login." : (verified.error ?? "Failed."));
   } catch (error) { say(String(error)); }
 };`,
-);
+      );
 
 /**
  * Approves one machine's sign-in request with the passkey. It may be opened on any computer or phone: the token
  * goes to the daemon that opened the request, never to this page. `machineId`, the ID it signs in as, is null once the request expired
  * or was claimed.
  */
-export const approvePage = (input: { readonly requestId: string; readonly machineId: string | null }): Response => input.machineId === null
-  ? shell("Sign-in expired", `<h1>This sign-in has expired</h1><p>Run <code>skill-sync login</code> again on the computer you are signing in.</p>`, "")
-  : shell(
-    "Sign in a computer",
-    `<h1>Sign in to skill sync</h1>
-     <p>Signing in <strong>${escapeHtml(input.machineId)}</strong>. Approve only if you just ran <code>skill-sync login</code> on it.</p>
+export const approvePage = (input: { readonly requestId: string; readonly maybeMachineId: Option.Option<string> }): Response =>
+  Option.match(input.maybeMachineId, {
+    onNone: () =>
+      shell("Sign-in expired", `<h1>This sign-in has expired</h1><p>Run <code>skill-sync login</code> again on the computer you are signing in.</p>`, ""),
+    onSome: (machineId) =>
+      shell(
+        "Sign in a computer",
+        `<h1>Sign in to skill sync</h1>
+     <p>Signing in <strong>${escapeHtml(machineId)}</strong>. Approve only if you just ran <code>skill-sync login</code> on it.</p>
      <button id="go">Approve with passkey</button><p id="status"></p>`,
-    `${CODEC}
+        `${CODEC}
 const REQUEST = ${JSON.stringify(input.requestId)};
 document.getElementById("go").onclick = async () => {
   try {
@@ -134,24 +139,26 @@ document.getElementById("go").onclick = async () => {
     setTimeout(() => { location.href = "/"; }, 1500);
   } catch (error) { say(String(error.message ?? error)); }
 };`,
-  );
+      ),
+  });
 
 const escapeHtml = (text: string): string => text.replace(/[<>&"]/g, (character) => `&#${character.charCodeAt(0)};`);
 
 /** The dashboard's front door when there is no session. */
-export const signInPage = (): Response => shell(
-  "Skill sync",
-  `<h1>Skill sync</h1>
+export const signInPage = (): Response =>
+  shell(
+    "Skill sync",
+    `<h1>Skill sync</h1>
    <p>Sign in with your jive.sh passkey to see your machines and folders.</p>
    <button id="go">Use passkey</button><p id="status"></p>`,
-  `${CODEC}
+    `${CODEC}
 document.getElementById("go").onclick = async () => {
   try {
     await signIn(undefined);
     location.reload();
   } catch (error) { say(String(error.message ?? error)); }
 };`,
-);
+  );
 
 /**
  * The dashboard, in three tabs kept in the address's hash so a reload stays on one:
@@ -166,8 +173,9 @@ document.getElementById("go").onclick = async () => {
  * partial updates; each computer's refinement report comes on it separately, as it changes. Built with DOM calls rather than HTML strings: machine names, paths and skill names
  * come from outside, and none of it should be able to inject markup here.
  */
-export const dashboardPage = (version: string): Response => new Response(
-  `<!doctype html><html><head><meta charset="utf-8"><title>Skill sync</title>
+export const dashboardPage = (version: string): Response =>
+  new Response(
+    `<!doctype html><html><head><meta charset="utf-8"><title>Skill sync</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
  :root{color-scheme:light dark;--fg:#111;--bg:#fff;--muted:#666;--line:#e3e3e3;--card:#fafafa;--ok:#1a7f37;--warn:#b35900}
@@ -803,12 +811,14 @@ function reloadAllowed() {
 connect();
 setInterval(render, 30000);
 </script></body></html>`,
-  { headers: HTML_HEADERS },
-);
+    { headers: HTML_HEADERS },
+  );
 
 /** Dashboard only. A new bearer token never enters a snapshot, URL or browser storage. */
 export function mcpPage(): Response {
-  const response = shell("MCP clients · Skill sync", `
+  const response = shell(
+    "MCP clients · Skill sync",
+    `
     <style>
       fieldset{margin:1rem 0;border:1px solid #8888;border-radius:.4rem}
       label{display:block;margin:.6rem 0}
@@ -835,7 +845,8 @@ export function mcpPage(): Response {
       <label>Token shown once <input id="token" readonly type="password" autocomplete="off"></label>
       <button id="copy">Copy token</button> <button id="clear">Clear</button>
     </section>
-    <h2>Clients</h2><div id="clients"></div>`, `
+    <h2>Clients</h2><div id="clients"></div>`,
+    `
     const byId = id => document.getElementById(id);
     const say = text => { byId("status").textContent = text; };
     const clear = () => { byId("token").value = ""; byId("secret").hidden = true; };
@@ -897,7 +908,8 @@ export function mcpPage(): Response {
       } catch (e) { say(e.message); }
       finally { button.disabled = false; }
     };
-    refresh().catch(e => say(e.message));`);
+    refresh().catch(e => say(e.message));`,
+  );
   response.headers.set("content-security-policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
   return response;
 }

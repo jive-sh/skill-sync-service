@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { discordInviteLink } from "@jive-sh/skill-sync";
+import { Option } from "effect";
 import { dashboardPage } from "../src/pages";
 
 test("the Discord invite adds only Attach Files to the existing server permissions", async () => {
@@ -8,7 +9,7 @@ test("the Discord invite adds only Attach Files to the existing server permissio
   expect(page).toContain(JSON.stringify(invite));
   const previous = 326417591360n;
   const attachFiles = 1n << 15n;
-  expect(new URL(invite).searchParams.get("permissions")).toBe(String(previous | attachFiles));
+  expect(Option.fromNullOr(new URL(invite).searchParams.get("permissions"))).toEqual(Option.some(String(previous | attachFiles)));
 });
 
 test("Discord setup explains image replies and both management permissions", async () => {

@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { Option, Predicate } from "effect";
 import { generateKeyPairSync } from "node:crypto";
+import { runInThisContext } from "node:vm";
 import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from "../src/pages";
 
 /**
@@ -9,10 +11,14 @@ import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from ".
  * (text, attributes, labels) holds a key.
  */
 
+const nullValue = (): unknown => JSON.parse("null");
+
 /** A Jive machine key as jive-daemon reports one: the raw P-256 point, base64url. */
 const jiveKey = (): string => {
   const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  return (publicKey.export({ format: "der", type: "spki" }) as Buffer).subarray(-65).toString("base64url");
+  const exported = publicKey.export({ format: "der", type: "spki" });
+  if (!Buffer.isBuffer(exported)) throw new Error("Expected DER Buffer");
+  return exported.subarray(-65).toString("base64url");
 };
 const NAMED = jiveKey();
 const NO_ID = jiveKey();
@@ -26,59 +32,116 @@ const expectNoKey = (html: string) => {
 const VERSION = "1.0.0";
 // Read before the DOM is installed, since happy-dom replaces the global Response.
 const dashboard = await dashboardPage(VERSION).text();
-const staticPages = await Promise.all([
-  signInPage(), registerPage(true), registerPage(false), mcpPage(),
-  approvePage({ requestId: "r", machineId: "panda" }), approvePage({ requestId: "r", machineId: null }),
-].map((response) => response.text()));
+const staticPages = await Promise.all(
+  [
+    signInPage(),
+    registerPage(true),
+    registerPage(false),
+    mcpPage(),
+    approvePage({ requestId: "r", maybeMachineId: Option.some("panda") }),
+    approvePage({ requestId: "r", maybeMachineId: Option.none() }),
+  ].map((response) => response.text()),
+);
 
 /** The one socket the page opens, standing in for the hub. */
 class FakeSocket {
   static readonly OPEN = 1;
-  static last: FakeSocket | undefined;
+  static maybeLast: Option.Option<FakeSocket> = Option.none();
   readonly readyState = FakeSocket.OPEN;
   readonly sent: string[] = [];
-  onopen: (() => void) | undefined;
-  onmessage: ((event: { data: string }) => void) | undefined;
-  onclose: (() => void) | undefined;
-  constructor(readonly url: string) { FakeSocket.last = this; }
-  send(data: string) { this.sent.push(data); }
+  onopen: () => void = () => {};
+  onmessage: (event: { readonly data: string }) => void = () => {};
+  onclose: () => void = () => {};
+  constructor(readonly url: string) {
+    FakeSocket.maybeLast = Option.some(this);
+  }
+  send(data: string) {
+    this.sent.push(data);
+  }
 }
-const deliver = (message: unknown) => FakeSocket.last!.onmessage!({ data: JSON.stringify(message) });
+const deliver = (message: unknown) => Option.getOrThrow(FakeSocket.maybeLast).onmessage({ data: JSON.stringify(message) });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 
-const folder = (skills: unknown[]) => ({ path: "/Users/someone/.claude/skills", enabled: true, state: "idle", detail: null,
-  lastActivityAt: null, lastActivity: null, skills });
+const elementById = (id: string): HTMLElement => Option.getOrThrow(Option.fromNullOr(document.getElementById(id)));
+const textOf = (node: Node): string => Option.getOrElse(Option.fromNullOr(node.textContent), () => "");
+
+interface WorkflowsSource {
+  readonly current: () => unknown;
+}
+const isWorkflowsSource = (value: unknown): value is WorkflowsSource =>
+  Predicate.isObject(value) && "current" in value && typeof value["current"] === "function";
+
+const folder = (skills: unknown[]) => ({
+  path: "/Users/someone/.claude/skills",
+  enabled: true,
+  state: "idle",
+  detail: nullValue(),
+  lastActivityAt: nullValue(),
+  lastActivity: nullValue(),
+  skills,
+});
 const snapshot = {
-  type: "snapshot", version: VERSION, publishedVersion: null,
-  machineIds: { [NAMED]: "panda", [NO_ID]: null },
-  skills: [{ name: "pr-watch", files: [
-    { path: "pr-watch/SKILL.md", hash: "a".repeat(64), editedAt: 2, updatedByKey: NO_ID },
-    { path: "pr-watch/notes.md", hash: "b".repeat(64), editedAt: 1, updatedByKey: NAMED },
-  ] }],
+  type: "snapshot",
+  version: VERSION,
+  publishedVersion: nullValue(),
+  machineIds: { [NAMED]: "panda", [NO_ID]: nullValue() },
+  skills: [
+    {
+      name: "pr-watch",
+      files: [
+        { path: "pr-watch/SKILL.md", hash: "a".repeat(64), editedAt: 2, updatedByKey: NO_ID },
+        { path: "pr-watch/notes.md", hash: "b".repeat(64), editedAt: 1, updatedByKey: NAMED },
+      ],
+    },
+  ],
   accounts: [],
   machines: [
-    { key: NAMED, id: "panda", online: true, daemonVersion: "0.34.0", lastSeen: null, discordBot: null, slackBot: null,
-      folders: [folder([{ name: "pr-watch", synced: true, local: true, files: [] }])] },
-    { key: NO_ID, id: null, online: false, daemonVersion: null, lastSeen: 0, discordBot: null, slackBot: null, folders: [folder([])] },
+    {
+      key: NAMED,
+      id: "panda",
+      online: true,
+      daemonVersion: "0.34.0",
+      lastSeen: nullValue(),
+      discordBot: nullValue(),
+      slackBot: nullValue(),
+      folders: [folder([{ name: "pr-watch", synced: true, local: true, files: [] }])],
+    },
+    {
+      key: NO_ID,
+      id: nullValue(),
+      online: false,
+      daemonVersion: nullValue(),
+      lastSeen: 0,
+      discordBot: nullValue(),
+      slackBot: nullValue(),
+      folders: [folder([])],
+    },
   ],
 };
-const notRunning = (machineKey: string) =>
-  ({ type: "refinement", machineKey, reportedAt: 0, refinement: { state: "notRunning", reason: "no agent is signed in" } });
+const notRunning = (machineKey: string) => ({
+  type: "refinement",
+  machineKey,
+  reportedAt: 0,
+  refinement: { state: "notRunning", reason: "no agent is signed in" },
+});
 
 beforeAll(() => {
   GlobalRegistrator.register({ url: "https://skill-sync.test/#computers" });
   Object.assign(globalThis, { WebSocket: FakeSocket });
   Object.assign(window, { WebSocket: FakeSocket });
-  const [, afterBody] = dashboard.split("<body>");
-  const [body, script] = afterBody!.split('<script type="module">');
-  document.body.innerHTML = body!;
-  new Function(script!.replace("</script></body></html>", ""))();
-  FakeSocket.last!.onopen!();
+  const bodyParts = dashboard.split("<body>");
+  const afterBody = Option.getOrThrow(Option.fromUndefinedOr(bodyParts[1]));
+  const scriptParts = afterBody.split('<script type="module">');
+  const body = Option.getOrThrow(Option.fromUndefinedOr(scriptParts[0]));
+  const script = Option.getOrThrow(Option.fromUndefinedOr(scriptParts[1]));
+  document.body.innerHTML = body;
+  runInThisContext(script.replace("</script></body></html>", ""));
+  Option.getOrThrow(FakeSocket.maybeLast).onopen();
 });
 afterAll(async () => {
-  const { refinementRoot } = await import("../src/client/refinement.tsx");
-  refinementRoot?.unmount();
-  await new Promise<void>(resolve => setImmediate(resolve));
+  const { maybeRefinementRoot } = await import("../src/client/refinement.tsx");
+  Option.map(maybeRefinementRoot, (root) => root.unmount());
+  await new Promise<void>((resolve) => setImmediate(resolve));
   await GlobalRegistrator.unregister();
 });
 
@@ -86,33 +149,41 @@ test("the Skills & computers tab names each computer by its ID, or No ID, and ne
   deliver(snapshot);
   await settle();
   const page = document.body.innerHTML;
-  const machines = document.getElementById("machines")!.textContent!;
+  const machines = textOf(elementById("machines"));
   expect(machines).toContain("panda");
   expect(machines).toContain("No ID");
   // Who last edited each synced file: the named computer by its ID, the other as No ID.
-  expect(document.getElementById("skills")!.textContent).toContain("last edited on No ID");
+  expect(textOf(elementById("skills"))).toContain("last edited on No ID");
   expectNoKey(page);
 });
 
 test("renaming a computer with no ID shows an empty field, not its key", async () => {
-  const renames = [...document.querySelectorAll<HTMLButtonElement>("#machines button.rename")].filter((button) => button.textContent === "Rename");
-  renames[1]!.click();
+  const renames = [...document.querySelectorAll<HTMLButtonElement>("#machines button.rename")].filter((button) => textOf(button) === "Rename");
+  Option.getOrThrow(Option.fromUndefinedOr(renames[1])).click();
   await settle();
-  const input = document.querySelector<HTMLInputElement>("#machines .head input")!;
-  expect(input.value).toBe("");
-  expect(input.getAttribute("aria-label")).toBe("New ID for No ID");
+  const maybeInput = Option.fromNullOr(document.querySelector("#machines .head input"));
+  if (Option.isNone(maybeInput) || !(maybeInput.value instanceof HTMLInputElement)) throw new Error("Expected rename input");
+  expect(maybeInput.value.value).toBe("");
+  expect(Option.fromNullOr(maybeInput.value.getAttribute("aria-label"))).toEqual(Option.some("New ID for No ID"));
   expectNoKey(document.body.innerHTML);
 });
 
 test("Workflows uses the dashboard computer list and only refreshes the graph for changed declarations", () => {
-  const source = (window as any).skillSyncWorkflows;
-  expect(document.querySelectorAll("nav.tabs button")[3]?.textContent).toBe("Workflows");
-  expect(document.getElementById("tab-workflows")?.hidden).toBeTrue();
-  expect(document.querySelector('link[href^="/workflows.css"]')).toBeNull();
+  const rawSource: unknown = Reflect.get(window, "skillSyncWorkflows");
+  if (!isWorkflowsSource(rawSource)) throw new Error("Expected window.skillSyncWorkflows");
+  const maybeWorkflowsTab = Option.fromUndefinedOr(document.querySelectorAll("nav.tabs button")[3]);
+  expect(Option.map(maybeWorkflowsTab, textOf)).toEqual(Option.some("Workflows"));
+  expect(elementById("tab-workflows").hidden).toBeTrue();
+  expect(Option.isNone(Option.fromNullOr(document.querySelector('link[href^="/workflows.css"]')))).toBeTrue();
   deliver(snapshot);
-  expect(source.current()).toEqual({ active: false, machines: [{ id: "panda", online: true }] });
+  expect(rawSource.current()).toEqual({ active: false, machines: [{ id: "panda", online: true }] });
   const changes: unknown[] = [];
-  const changed = (event: Event) => changes.push((event as CustomEvent).detail);
+  const changed = (event: Event) => {
+    if (event instanceof CustomEvent) {
+      const detail: unknown = event.detail;
+      changes.push(detail);
+    }
+  };
   window.addEventListener("skill-sync-workflows", changed);
   deliver(snapshot);
   deliver({ type: "workflowCatalogChanged", machineKey: NAMED });
@@ -123,14 +194,14 @@ test("Workflows uses the dashboard computer list and only refreshes the graph fo
 });
 
 test("the Skill refinement tab heads each computer with its ID, or No ID, and never its key", async () => {
-  document.getElementById("tab-refinement")!.hidden = false;
+  elementById("tab-refinement").hidden = false;
   deliver(notRunning(NAMED));
   deliver(notRunning(NO_ID));
   // The tab's two imports from the platform are only drawn for a running workflow; these reports are not running.
   // The platform's dashboard, drawn for a running workflow, stands in as its header, recording where it would fetch figures.
   const figuresUrls: string[] = [];
   mock.module("@jive-sh/workflow-platform/dashboard", () => ({
-    WorkflowsDashboard: (props: { header: unknown; figuresUrl: (workflow: string) => string; renderSteps: unknown }) => {
+    WorkflowsDashboard: (props: { readonly header: unknown; readonly figuresUrl: (workflow: string) => string; readonly renderSteps: unknown }) => {
       expect(typeof props.renderSteps).toBe("function");
       figuresUrls.push(props.figuresUrl("pr-watch"));
       return props.header;
@@ -138,20 +209,34 @@ test("the Skill refinement tab heads each computer with its ID, or No ID, and ne
   }));
   mock.module("@jive-sh/workflow-platform/dashboard/dashboard.css", () => ({}));
   const reason = "no configured account is bound to a writer: claude .claude claude-opus-4 (model not offered by any step)";
-  deliver({ type: "refinement", machineKey: NAMED, reportedAt: 0,
-    refinement: { state: "running", data: { view: { workflows: [] }, figures: {}, draftingNotRunning: reason } } });
+  deliver({
+    type: "refinement",
+    machineKey: NAMED,
+    reportedAt: 0,
+    refinement: {
+      state: "running",
+      data: {
+        cpu: { limit: 1, use: nullValue() },
+        runsNow: [],
+        view: { workflows: [] },
+        figures: {},
+        draftingNotRunning: reason,
+      },
+    },
+  });
   await import("../src/client/refinement.tsx");
   await settle();
-  const tab = document.getElementById("refinement")!;
-  const headings = [...tab.querySelectorAll("strong")].map((heading) => heading.textContent);
+  const tab = elementById("refinement");
+  const headings = [...tab.querySelectorAll("strong")].map(textOf);
   expect(headings.sort()).toEqual(["No ID", "panda"]);
   // A running workflow whose computer has no bound writer still draws its diagram, and says why nothing drafts there.
-  expect(tab.textContent).toContain(`Local drafting is not running: ${reason}`);
-  expect(tab.textContent!.match(/Local drafting is not running/g)).toHaveLength(1);
+  const tabText = textOf(tab);
+  expect(tabText).toContain(`Local drafting is not running: ${reason}`);
+  expect(Option.getOrElse(Option.fromNullOr(tabText.match(/Local drafting is not running/g)), () => [])).toHaveLength(1);
   expectNoKey(tab.innerHTML);
   // Its figures are asked for by the computer's ID, never its key.
   expect(new Set(figuresUrls)).toEqual(new Set(["/dashboard/refinement-figures?machine=panda&workflow=pr-watch"]));
-  document.getElementById("tab-refinement")!.hidden = true;
+  elementById("tab-refinement").hidden = true;
   deliver(snapshot);
   await settle();
   expect(tab.childElementCount).toBe(0);

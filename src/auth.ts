@@ -3,7 +3,10 @@ import {
   generateRegistrationOptions,
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
+import { Option, Schema } from "effect";
 import { Query } from "effect-qb";
 import { challenges, credentials, firstRow, rows } from "./database";
 import type { Env } from "./env";
@@ -36,10 +39,104 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
 const origin = (request: Request): string => new URL(request.url).origin;
 
+const AttachmentSchema = Schema.Literals(["cross-platform", "platform"]);
+const ClientExtensionResultsSchema = Schema.Struct({
+  appid: Schema.OptionFromOptionalKey(Schema.Boolean),
+  credProps: Schema.OptionFromOptionalKey(Schema.Struct({ rk: Schema.OptionFromOptionalKey(Schema.Boolean) })),
+  hmacCreateSecret: Schema.OptionFromOptionalKey(Schema.Boolean),
+});
+
+const RegistrationPayloadSchema = Schema.Struct({
+  challenge: Schema.String,
+  response: Schema.Struct({
+    id: Schema.String,
+    rawId: Schema.String,
+    type: Schema.Literal("public-key"),
+    authenticatorAttachment: Schema.OptionFromOptionalKey(AttachmentSchema),
+    clientExtensionResults: ClientExtensionResultsSchema,
+    response: Schema.Struct({
+      clientDataJSON: Schema.String,
+      attestationObject: Schema.String,
+      authenticatorData: Schema.OptionFromOptionalKey(Schema.String),
+      transports: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
+      publicKeyAlgorithm: Schema.OptionFromOptionalKey(Schema.Finite),
+      publicKey: Schema.OptionFromOptionalKey(Schema.String),
+    }),
+  }),
+});
+
+const AuthenticationPayloadSchema = Schema.Struct({
+  challenge: Schema.String,
+  request: Schema.OptionFromOptionalKey(Schema.String),
+  response: Schema.Struct({
+    id: Schema.String,
+    rawId: Schema.String,
+    type: Schema.Literal("public-key"),
+    authenticatorAttachment: Schema.OptionFromOptionalKey(AttachmentSchema),
+    clientExtensionResults: ClientExtensionResultsSchema,
+    response: Schema.Struct({
+      clientDataJSON: Schema.String,
+      authenticatorData: Schema.String,
+      signature: Schema.String,
+      userHandle: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
+    }),
+  }),
+});
+
+function toClientExtensionResults(input: typeof ClientExtensionResultsSchema.Type): RegistrationResponseJSON["clientExtensionResults"] {
+  return {
+    ...Option.match(input.appid, { onNone: () => ({}), onSome: (appid) => ({ appid }) }),
+    ...Option.match(input.credProps, {
+      onNone: () => ({}),
+      onSome: (credProps) => ({
+        credProps: Option.match(credProps.rk, { onNone: () => ({}), onSome: (rk) => ({ rk }) }),
+      }),
+    }),
+    ...Option.match(input.hmacCreateSecret, { onNone: () => ({}), onSome: (hmacCreateSecret) => ({ hmacCreateSecret }) }),
+  };
+}
+
+function toRegistrationResponse(input: (typeof RegistrationPayloadSchema.Type)["response"]): RegistrationResponseJSON {
+  return {
+    id: input.id,
+    rawId: input.rawId,
+    type: input.type,
+    ...Option.match(input.authenticatorAttachment, { onNone: () => ({}), onSome: (authenticatorAttachment) => ({ authenticatorAttachment }) }),
+    clientExtensionResults: toClientExtensionResults(input.clientExtensionResults),
+    response: {
+      clientDataJSON: input.response.clientDataJSON,
+      attestationObject: input.response.attestationObject,
+      ...Option.match(input.response.authenticatorData, { onNone: () => ({}), onSome: (authenticatorData) => ({ authenticatorData }) }),
+      ...Option.match(input.response.transports, { onNone: () => ({}), onSome: (transports) => ({ transports: [...transports] }) }),
+      ...Option.match(input.response.publicKeyAlgorithm, { onNone: () => ({}), onSome: (publicKeyAlgorithm) => ({ publicKeyAlgorithm }) }),
+      ...Option.match(input.response.publicKey, { onNone: () => ({}), onSome: (publicKey) => ({ publicKey }) }),
+    },
+  };
+}
+
+function toAuthenticationResponse(input: (typeof AuthenticationPayloadSchema.Type)["response"]): AuthenticationResponseJSON {
+  const maybeUserHandle = Option.flatten(input.response.userHandle);
+  return {
+    id: input.id,
+    rawId: input.rawId,
+    type: input.type,
+    ...Option.match(input.authenticatorAttachment, { onNone: () => ({}), onSome: (authenticatorAttachment) => ({ authenticatorAttachment }) }),
+    clientExtensionResults: toClientExtensionResults(input.clientExtensionResults),
+    response: {
+      clientDataJSON: input.response.clientDataJSON,
+      authenticatorData: input.response.authenticatorData,
+      signature: input.response.signature,
+      ...Option.match(maybeUserHandle, { onNone: () => ({}), onSome: (userHandle) => ({ userHandle }) }),
+    },
+  };
+}
+
+const ChallengeOnlySchema = Schema.Struct({ challenge: Schema.String });
+
 /** Whether a passkey is registered: registration is open only until the first one is. */
 export async function isClaimed(env: Env): Promise<boolean> {
-  const row = await firstRow(env.DB, Query.select({ credential_id: credentials.credential_id }).pipe(Query.from(credentials), Query.limit(1)));
-  return row !== undefined;
+  const maybeRow = await firstRow(env.DB, Query.select({ credential_id: credentials.credential_id }).pipe(Query.from(credentials), Query.limit(1)));
+  return Option.isSome(maybeRow);
 }
 
 /** Stored so it can be checked once and then destroyed; a challenge that survives its use is replayable. */
@@ -48,14 +145,19 @@ async function rememberChallenge(env: Env, challenge: string, purpose: string): 
 }
 
 async function consumeChallenge(env: Env, challenge: string, purpose: string): Promise<boolean> {
-  const row = await firstRow(env.DB, Query.select({ expires_at: challenges.expires_at }).pipe(
-    Query.from(challenges), Query.where(Query.and(Query.eq(challenges.challenge, challenge), Query.eq(challenges.purpose, purpose)))));
+  const maybeRow = await firstRow(
+    env.DB,
+    Query.select({ expires_at: challenges.expires_at }).pipe(
+      Query.from(challenges),
+      Query.where(Query.and(Query.eq(challenges.challenge, challenge), Query.eq(challenges.purpose, purpose))),
+    ),
+  );
   await rows(env.DB, Query.delete(challenges).pipe(Query.where(Query.eq(challenges.challenge, challenge))));
   await rows(env.DB, Query.delete(challenges).pipe(Query.where(Query.lt(challenges.expires_at, Date.now()))));
-  return row !== undefined && row.expires_at > Date.now();
+  return Option.exists(maybeRow, (row) => row.expires_at > Date.now());
 }
 
-export async function registerOptions(request: Request, env: Env): Promise<Response> {
+export async function registerOptions(_request: Request, env: Env): Promise<Response> {
   if (await isClaimed(env)) return json({ error: "registration is closed" }, 403);
 
   const options = await generateRegistrationOptions({
@@ -77,27 +179,37 @@ export async function registerOptions(request: Request, env: Env): Promise<Respo
 export async function registerVerify(request: Request, env: Env): Promise<Response> {
   if (await isClaimed(env)) return json({ error: "registration is closed" }, 403);
 
-  const body = await request.json() as { response?: unknown; challenge?: unknown };
-  if (typeof body.challenge !== "string" || !(await consumeChallenge(env, body.challenge, "register"))) {
+  const rawBody: unknown = await request.json();
+  const maybeChallenge = Schema.decodeUnknownOption(ChallengeOnlySchema)(rawBody);
+  if (Option.isNone(maybeChallenge) || !(await consumeChallenge(env, maybeChallenge.value.challenge, "register"))) {
     return json({ error: "unknown or expired challenge" }, 400);
   }
+  const maybePayload = Schema.decodeUnknownOption(RegistrationPayloadSchema)(rawBody);
+  if (Option.isNone(maybePayload)) return json({ error: "not verified" }, 400);
 
   const verified = await verifyRegistrationResponse({
-    response: body.response as never,
-    expectedChallenge: body.challenge,
+    response: toRegistrationResponse(maybePayload.value.response),
+    expectedChallenge: maybePayload.value.challenge,
     expectedOrigin: origin(request),
     expectedRPID: RP_ID,
   });
-  if (!verified.verified || !verified.registrationInfo) return json({ error: "not verified" }, 400);
+  const maybeInfo = Option.fromUndefinedOr(verified.registrationInfo);
+  if (!verified.verified || Option.isNone(maybeInfo)) return json({ error: "not verified" }, 400);
 
-  const { credential } = verified.registrationInfo;
-  await rows(env.DB, Query.insert(credentials, {
-    credential_id: credential.id, public_key: bytesToBase64(credential.publicKey), counter: credential.counter, created_at: Date.now(),
-  }));
+  const { credential } = maybeInfo.value;
+  await rows(
+    env.DB,
+    Query.insert(credentials, {
+      credential_id: credential.id,
+      public_key: bytesToBase64(credential.publicKey),
+      counter: credential.counter,
+      created_at: Date.now(),
+    }),
+  );
   return json({ ok: true });
 }
 
-export async function loginOptions(request: Request, env: Env): Promise<Response> {
+export async function loginOptions(_request: Request, env: Env): Promise<Response> {
   const results = await rows(env.DB, Query.select({ credential_id: credentials.credential_id }).pipe(Query.from(credentials)));
   const options = await generateAuthenticationOptions({
     rpID: RP_ID,
@@ -114,43 +226,54 @@ export async function loginOptions(request: Request, env: Env): Promise<Response
  * secret (`claimSignInRequest`), never to this page.
  */
 export async function loginVerify(request: Request, env: Env): Promise<Response> {
-  const body = await request.json() as { response?: unknown; challenge?: unknown; request?: unknown };
-  if (typeof body.challenge !== "string" || !(await consumeChallenge(env, body.challenge, "login"))) {
+  const rawBody: unknown = await request.json();
+  const maybeChallenge = Schema.decodeUnknownOption(ChallengeOnlySchema)(rawBody);
+  if (Option.isNone(maybeChallenge) || !(await consumeChallenge(env, maybeChallenge.value.challenge, "login"))) {
     return json({ error: "unknown or expired challenge" }, 400);
   }
+  const maybePayload = Schema.decodeUnknownOption(AuthenticationPayloadSchema)(rawBody);
+  if (Option.isNone(maybePayload)) return json({ error: "unknown credential" }, 400);
 
-  const id = (body.response as { id?: string } | undefined)?.id;
-  const stored = await firstRow(env.DB, Query.select({
-    credential_id: credentials.credential_id, public_key: credentials.public_key, counter: credentials.counter,
-  }).pipe(Query.from(credentials), Query.where(Query.eq(credentials.credential_id, id ?? ""))));
-  if (stored === undefined) return json({ error: "unknown credential" }, 400);
+  const maybeStored = await firstRow(
+    env.DB,
+    Query.select({
+      credential_id: credentials.credential_id,
+      public_key: credentials.public_key,
+      counter: credentials.counter,
+    }).pipe(Query.from(credentials), Query.where(Query.eq(credentials.credential_id, maybePayload.value.response.id))),
+  );
+  if (Option.isNone(maybeStored)) return json({ error: "unknown credential" }, 400);
 
   const verified = await verifyAuthenticationResponse({
-    response: body.response as never,
-    expectedChallenge: body.challenge,
+    response: toAuthenticationResponse(maybePayload.value.response),
+    expectedChallenge: maybePayload.value.challenge,
     expectedOrigin: origin(request),
     expectedRPID: RP_ID,
     credential: {
-      id: stored.credential_id,
-      publicKey: base64ToBytes(stored.public_key),
-      counter: stored.counter,
+      id: maybeStored.value.credential_id,
+      publicKey: base64ToBytes(maybeStored.value.public_key),
+      counter: maybeStored.value.counter,
     },
   });
   if (!verified.verified) return json({ error: "not verified" }, 400);
 
   // A counter that fails to advance is the signature of a cloned authenticator, so the new value is
   // recorded even though nothing here rejects on it yet.
-  await rows(env.DB, Query.update(credentials, { counter: verified.authenticationInfo.newCounter }).pipe(
-    Query.where(Query.eq(credentials.credential_id, stored.credential_id))));
+  await rows(
+    env.DB,
+    Query.update(credentials, { counter: verified.authenticationInfo.newCounter }).pipe(
+      Query.where(Query.eq(credentials.credential_id, maybeStored.value.credential_id)),
+    ),
+  );
 
   const session = await createSession(env);
   const headers = { "content-type": "application/json", "set-cookie": session };
-  if (typeof body.request !== "string") return new Response(JSON.stringify({ ok: true }), { headers });
-  const machine = await approveSignInRequest(env, body.request);
-  if (machine === undefined) {
+  if (Option.isNone(maybePayload.value.request)) return new Response(JSON.stringify({ ok: true }), { headers });
+  const maybeMachine = await approveSignInRequest(env, maybePayload.value.request.value);
+  if (Option.isNone(maybeMachine)) {
     return new Response(JSON.stringify({ error: "this sign-in request has expired; run skill-sync login again" }), { status: 410, headers });
   }
-  return new Response(JSON.stringify({ ok: true, machine }), { headers });
+  return new Response(JSON.stringify({ ok: true, machine: maybeMachine.value }), { headers });
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -158,8 +281,8 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(new ArrayBuffer(value.length));
   const decoded = atob(value);
+  const bytes = new Uint8Array(new ArrayBuffer(decoded.length));
   for (let index = 0; index < decoded.length; index += 1) bytes[index] = decoded.charCodeAt(index);
-  return bytes.subarray(0, decoded.length) as Uint8Array<ArrayBuffer>;
+  return bytes;
 }

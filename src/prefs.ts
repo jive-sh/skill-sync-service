@@ -12,9 +12,14 @@ import type { Env } from "./env";
  */
 export async function prefsFor(env: Env, machineKey: string): Promise<FolderPrefs[]> {
   const [enabled, list] = await Promise.all([
-    rows(env.DB, Query.select({ path: folders.path }).pipe(
-      Query.from(folders), Query.where(Query.and(Query.eq(folders.machine_key, machineKey), Query.eq(folders.enabled, 1))),
-      Query.orderBy(folders.path))),
+    rows(
+      env.DB,
+      Query.select({ path: folders.path }).pipe(
+        Query.from(folders),
+        Query.where(Query.and(Query.eq(folders.machine_key, machineKey), Query.eq(folders.enabled, 1))),
+        Query.orderBy(folders.path),
+      ),
+    ),
     rows(env.DB, Query.select({ skill: syncedSkills.skill }).pipe(Query.from(syncedSkills), Query.orderBy(syncedSkills.skill))),
   ]);
   const skills = list.map((row) => row.skill);

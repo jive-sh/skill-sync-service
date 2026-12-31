@@ -10,17 +10,19 @@ import ts from "typescript";
  */
 
 const root = join(import.meta.dir, "..", "src");
-const SQL_STATEMENT = /\bselect\b[\s\S]*\bfrom\b|\binsert\s+(or\s+\w+\s+)?into\b|\bupdate\s+["\w]+\s+set\b|\bdelete\s+from\b|\bcreate\s+(unique\s+)?(table|index)\b|\breplace\s+into\b/i;
+const SQL_STATEMENT =
+  /\bselect\b[\s\S]*\bfrom\b|\binsert\s+(or\s+\w+\s+)?into\b|\bupdate\s+["\w]+\s+set\b|\bdelete\s+from\b|\bcreate\s+(unique\s+)?(table|index)\b|\breplace\s+into\b/i;
 const DATABASE_RECEIVER = /(^|\.)(DB|db|sql)$/;
 
-const sourceFiles = (directory: string): string[] => readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-  const path = join(directory, entry.name);
-  if (entry.isDirectory()) return entry.name === "migrations" ? [] : sourceFiles(path);
-  return /\.(ts|tsx)$/.test(entry.name) ? [path] : [];
-});
+const sourceFiles = (directory: string): string[] =>
+  readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) return entry.name === "migrations" ? [] : sourceFiles(path);
+    return /\.(ts|tsx)$/.test(entry.name) ? [path] : [];
+  });
 
 /** Each place in `path` that runs or spells out SQL by hand, as "file:line: what". */
-export function rawSql(path: string, text: string): string[] {
+function rawSql(path: string, text: string): string[] {
   const file = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const found: string[] = [];
   const report = (node: ts.Node, what: string) =>
@@ -60,6 +62,6 @@ test("the check catches each way back to hand-written SQL", () => {
   expect(caught('const q = "CREATE INDEX IF NOT EXISTS i ON t(a)";')).toBe(1);
   // Not SQL: an HTTP method, a regular expression's exec, and the effect-qb D1 client's own batch.
   expect(caught('if (method === "DELETE") return;')).toBe(0);
-  expect(caught('/^a$/.exec(path);')).toBe(0);
+  expect(caught("/^a$/.exec(path);")).toBe(0);
   expect(caught("client.batch(plans);")).toBe(0);
 });

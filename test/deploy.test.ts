@@ -1,30 +1,50 @@
 import { expect, test } from "bun:test";
+import { Option } from "effect";
 import { deploymentCredentials, waitForD1Access } from "../ci/deploy";
 
 const env = { ACTIONS_ID_TOKEN_REQUEST_URL: "https://example.test/id?job=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "job" };
 const variables = { CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "test_value" };
 const origin = "https://example-org.convex.cloud";
 const issued = { status: "issued", variables, expiresAt: Date.now() + 300000 };
+
+function makeFetch(handler: (input: string | URL | Request, maybeInit: Option.Option<RequestInit>) => Promise<Response>): typeof fetch {
+  const send: typeof fetch = Object.assign(
+    (input: string | URL | Request, init: RequestInit = {}) => handler(input, Object.keys(init).length === 0 ? Option.none() : Option.some(init)),
+    { preconnect: fetch.preconnect },
+  );
+  return send;
+}
+
 function fake(directory: string, grant: unknown) {
   const calls: Request[] = [];
-  const send = async (url: URL, options: RequestInit) => {
-    calls.push(new Request(url.href, options));
-    return Response.json(url.host === "example.test" ? { value: url.searchParams.get("audience") }
-      : url.host === "api.jive.sh" ? { status: "success", value: directory } : grant);
-  };
-  return { calls, run: () => deploymentCredentials("cloudflare:abc", env, send as typeof fetch) };
+  const send = makeFetch(async (input, maybeInit) => {
+    const url = input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+    calls.push(Option.match(maybeInit, { onNone: () => new Request(url.href), onSome: (init) => new Request(url.href, init) }));
+    return Response.json(
+      url.host === "example.test"
+        ? { value: Option.getOrElse(Option.fromNullOr(url.searchParams.get("audience")), () => "") }
+        : url.host === "api.jive.sh"
+          ? { status: "success", value: directory }
+          : grant,
+    );
+  });
+  return { calls, run: () => deploymentCredentials("cloudflare:abc", env, send) };
 }
 
 test("only the org server receives the deployment request, for this Worker", async () => {
   const { run, calls } = fake(origin, issued);
   expect(await run()).toEqual(variables);
   expect(calls).toHaveLength(4);
-  expect(calls.every(r => r.redirect === "error")).toBeTrue();
-  expect(calls[1]!.headers.get("authorization")).toBe("Bearer https://api.jive.sh");
-  expect(calls[3]!.headers.get("authorization")).toBe("Bearer jive-organization:jive-sh");
-  expect(calls[3]!.url).toBe("https://example-org.convex.site/ci/connectors/issue");
-  expect(await calls[3]!.json()).toEqual({ connection: "cloudflare:abc",
-    grant: { resourceType: "deployment", instance: "jive-skill-sync", permission: "deploy" } });
+  expect(calls.every((r) => r.redirect === "error")).toBeTrue();
+  const second = Option.getOrThrow(Option.fromUndefinedOr(calls[1]));
+  const fourth = Option.getOrThrow(Option.fromUndefinedOr(calls[3]));
+  expect(Option.fromNullOr(second.headers.get("authorization"))).toEqual(Option.some("Bearer https://api.jive.sh"));
+  expect(Option.fromNullOr(fourth.headers.get("authorization"))).toEqual(Option.some("Bearer jive-organization:jive-sh"));
+  expect(fourth.url).toBe("https://example-org.convex.site/ci/connectors/issue");
+  expect(JSON.parse(await fourth.text())).toEqual({
+    connection: "cloudflare:abc",
+    grant: { resourceType: "deployment", instance: "jive-skill-sync", permission: "deploy" },
+  });
 });
 
 test("no static credential fallback, redirects to another host or exposure of rejected values", async () => {
@@ -47,14 +67,21 @@ function cloudflare(statuses: number[]) {
   const calls: Request[] = [];
   const sleeps: number[] = [];
   let clock = 0;
-  const wait = (timeoutMs: number) => waitForD1Access(
-    { accountId: "a".repeat(32), token: "fresh", databaseId: "db-1", timeoutMs, intervalMs: 2000 },
-    (async (url: string, options: RequestInit) => {
-      calls.push(new Request(url, options));
-      return new Response("{}", { status: statuses[Math.min(calls.length - 1, statuses.length - 1)] });
-    }) as typeof fetch,
-    async (ms) => { sleeps.push(ms); clock += ms; },
-    () => clock);
+  const wait = (timeoutMs: number) =>
+    waitForD1Access(
+      { accountId: "a".repeat(32), token: "fresh", databaseId: "db-1", timeoutMs, intervalMs: 2000 },
+      makeFetch(async (input, maybeInit) => {
+        const url = input instanceof URL ? input.href : typeof input === "string" ? input : input.url;
+        calls.push(Option.match(maybeInit, { onNone: () => new Request(url), onSome: (init) => new Request(url, init) }));
+        const status = Option.getOrElse(Option.fromUndefinedOr(statuses[Math.min(calls.length - 1, statuses.length - 1)]), () => 500);
+        return new Response("{}", { status });
+      }),
+      async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      () => clock,
+    );
   return { calls, sleeps, wait };
 }
 
@@ -63,9 +90,10 @@ test("the deploy waits until Cloudflare accepts the new token for D1", async () 
   await d1.wait(60000);
   expect(d1.calls).toHaveLength(3);
   expect(d1.sleeps).toEqual([2000, 2000]);
-  expect(d1.calls[0]!.url).toBe(`https://api.cloudflare.com/client/v4/accounts/${"a".repeat(32)}/d1/database/db-1/query`);
-  expect(d1.calls[0]!.headers.get("authorization")).toBe("Bearer fresh");
-  expect(await d1.calls[0]!.json()).toEqual({ sql: "SELECT 1" });
+  const first = Option.getOrThrow(Option.fromUndefinedOr(d1.calls[0]));
+  expect(first.url).toBe(`https://api.cloudflare.com/client/v4/accounts/${"a".repeat(32)}/d1/database/db-1/query`);
+  expect(Option.fromNullOr(first.headers.get("authorization"))).toEqual(Option.some("Bearer fresh"));
+  expect(JSON.parse(await first.text())).toEqual({ sql: "SELECT 1" });
 });
 
 test("a token D1 never accepts fails the deploy once the wait is over", async () => {

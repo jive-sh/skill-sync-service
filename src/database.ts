@@ -1,8 +1,9 @@
 import { D1Client } from "@effect/sql-d1";
 import { SqliteClient } from "@effect/sql-sqlite-do";
-import { Cause, Effect, Exit } from "effect";
+import { Cause, Effect, Exit, Option, Predicate } from "effect";
+import type * as SqlClient from "effect/sql/SqlClient";
 import { Column, PrimaryKey, Query, Table } from "effect-qb";
-import { Executor, Query as SqliteQuery, Renderer } from "effect-qb/sqlite";
+import { Executor, Renderer } from "effect-qb/sqlite";
 
 /**
  * The service's D1 tables, as `migrations/` builds them. Each statement the service runs is an effect-qb plan over these,
@@ -100,7 +101,10 @@ const sessionFirstReportsColumns = Table.make("session_first_reports", {
   machine_key: Column.text(),
   reported_at: Column.int(),
 });
-export const sessionFirstReports = PrimaryKey.make(sessionFirstReportsColumns, [sessionFirstReportsColumns.columns.tool, sessionFirstReportsColumns.columns.session_id]);
+export const sessionFirstReports = PrimaryKey.make(sessionFirstReportsColumns, [
+  sessionFirstReportsColumns.columns.tool,
+  sessionFirstReportsColumns.columns.session_id,
+]);
 
 export const signInRequests = Table.make("sign_in_requests", {
   request_id: Column.text().pipe(Column.primaryKey),
@@ -131,7 +135,11 @@ const mcpClientWorkflowsColumns = Table.make("mcp_client_workflows", {
   workflow: Column.text(),
   device_hash: Column.text(),
 });
-export const mcpClientWorkflows = PrimaryKey.make(mcpClientWorkflowsColumns, [mcpClientWorkflowsColumns.columns.client_id, mcpClientWorkflowsColumns.columns.machine_key, mcpClientWorkflowsColumns.columns.workflow]);
+export const mcpClientWorkflows = PrimaryKey.make(mcpClientWorkflowsColumns, [
+  mcpClientWorkflowsColumns.columns.client_id,
+  mcpClientWorkflowsColumns.columns.machine_key,
+  mcpClientWorkflowsColumns.columns.workflow,
+]);
 
 export const sessionChallenges = Table.make("session_challenges", {
   challenge_hash: Column.text().pipe(Column.primaryKey),
@@ -193,7 +201,7 @@ const executor = Executor.make();
 const renderer = Renderer.make();
 
 /** A plan the SQLite executor accepts. */
-type Plan = Query.QueryPlan<any, any, any, any, any, any, any, any, any, any>;
+type Plan = Parameters<ReturnType<typeof Query.distinct>>[0];
 type Rows<P extends Plan> = Query.ResultRows<P>;
 /** `P` if SQLite can run it, else effect-qb's error naming why; for a list of plans, checked one by one. */
 type SqlitePlan<P> = P extends Plan ? Query.DialectCompatiblePlan<P, "sqlite"> : never;
@@ -214,50 +222,51 @@ async function settle<A>(effect: Effect.Effect<A, unknown>): Promise<A> {
  * and `cause` down to the innermost failure and takes its message.
  */
 function failureOf(failure: unknown): Error {
-  let innermost = failure;
-  for (let depth = 0; depth < 10; depth++) {
-    if (typeof innermost !== "object" || innermost === null) break;
-    const next = "reason" in innermost && innermost.reason !== undefined ? innermost.reason
-      : "cause" in innermost && innermost.cause !== undefined ? innermost.cause : undefined;
-    if (next === undefined || next === innermost) break;
-    innermost = next;
+  let innermost: unknown = failure;
+  for (let depth = 0; depth < 10; depth += 1) {
+    if (!Predicate.isObject(innermost)) break;
+    const current = innermost;
+    const maybeNext = Option.orElse("reason" in current ? Option.fromUndefinedOr(current["reason"]) : Option.none(), () =>
+      "cause" in current ? Option.fromUndefinedOr(current["cause"]) : Option.none(),
+    );
+    if (Option.isNone(maybeNext) || maybeNext.value === current) break;
+    innermost = maybeNext.value;
   }
-  const message = typeof innermost === "object" && innermost !== null && "message" in innermost ? String(innermost.message) : String(innermost);
+  const message = Predicate.isObject(innermost) && "message" in innermost ? String(innermost["message"]) : String(innermost);
   return new Error(message, { cause: failure });
 }
 
-const onD1 = <A, E>(db: D1Database, effect: Effect.Effect<A, E, D1Client.D1Client>) =>
+const onD1 = <A, E>(db: D1Database, effect: Effect.Effect<A, E, D1Client.D1Client | SqlClient.SqlClient>) =>
   settle(Effect.provide(effect, D1Client.layer({ db })));
 
 /** The rows `plan` reads (or returns) on D1. */
-export const rows = <P extends Plan>(db: D1Database, plan: Query.DialectCompatiblePlan<P, "sqlite">): Promise<Rows<P>> =>
-  onD1(db, executor.execute(plan) as Effect.Effect<Rows<P>, unknown, D1Client.D1Client>);
+export const rows = <P extends Plan>(db: D1Database, plan: Query.DialectCompatiblePlan<P, "sqlite">): Promise<Rows<P>> => onD1(db, executor.execute(plan));
 
-/** The first row `plan` reads (or returns) on D1, or undefined. */
-export const firstRow = async <P extends Plan>(db: D1Database, plan: Query.DialectCompatiblePlan<P, "sqlite">): Promise<Rows<P>[number] | undefined> =>
-  (await rows<P>(db, plan))[0];
+/** The first row `plan` reads (or returns) on D1, or none. */
+export const firstRow = async <P extends Plan>(db: D1Database, plan: Query.DialectCompatiblePlan<P, "sqlite">): Promise<Option.Option<Rows<P>[number]>> =>
+  Option.fromUndefinedOr((await rows<P>(db, plan))[0]);
 
 /**
  * Runs `plans` on D1 as one batch, which D1 applies atomically: all of them or none. Returns how many rows each returned,
  * so a plan with `Query.returning` reports how many rows it changed.
  */
-export const batch = <const Plans extends ReadonlyArray<Plan>>(db: D1Database, plans: { readonly [K in keyof Plans]: SqlitePlan<Plans[K]> }): Promise<ReadonlyArray<number>> =>
-  onD1(db, Effect.gen(function* () {
-    const client = yield* D1Client.D1Client;
-    const results = yield* client.batch(plans.map((plan) => {
-      const rendered = renderer.render(plan);
-      return client.unsafe(rendered.sql, [...rendered.params]);
-    }));
-    return results.map((result) => result.length);
-  }));
-
-/**
- * `ON CONFLICT (columns) DO NOTHING` on an insert. effect-qb 0.26.1 builds it (`Query.onConflict(columns)`), but types the
- * result with no dialect when no update is given, so the SQLite executor refuses it; the insert keeps its own type here.
- * For an insert of one row, `Query.upsert(table, row, columns)` says the same and needs nothing of this.
- */
-export const onConflictDoNothing = (columns: readonly [string, ...string[]]) =>
-  <P extends Plan>(plan: P): P => (SqliteQuery.onConflict as (target: readonly string[]) => (plan: P) => P)(columns)(plan);
+export const batch = <const Plans extends ReadonlyArray<Plan>>(
+  db: D1Database,
+  plans: { readonly [K in keyof Plans]: SqlitePlan<Plans[K]> },
+): Promise<ReadonlyArray<number>> =>
+  onD1(
+    db,
+    Effect.gen(function* () {
+      const client = yield* D1Client.D1Client;
+      const results = yield* client.batch(
+        plans.map((plan) => {
+          const rendered = renderer.render(plan);
+          return client.unsafe(rendered.sql, [...rendered.params]);
+        }),
+      );
+      return results.map((result) => result.length);
+    }),
+  );
 
 /** The SQL `plan` renders to: what the hub keys its stored snapshot of a table by. */
 export const sqlOf = <P extends Plan>(plan: Query.DialectCompatiblePlan<P, "sqlite">): string => renderer.render(plan).sql;
@@ -268,6 +277,6 @@ export const sqlOf = <P extends Plan>(plan: Query.DialectCompatiblePlan<P, "sqli
  */
 export const storageRows = <P extends Plan>(sql: SqlStorage, plan: Query.DialectCompatiblePlan<P, "sqlite">): Rows<P> => {
   const exit = Effect.runSyncExit(Effect.provide(executor.execute(plan), SqliteClient.layer({ db: sql })));
-  if (Exit.isSuccess(exit)) return exit.value as Rows<P>;
+  if (Exit.isSuccess(exit)) return exit.value;
   throw failureOf(Cause.squash(exit.cause));
 };

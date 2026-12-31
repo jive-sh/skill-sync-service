@@ -26,11 +26,14 @@ const RepositoryName = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9](?:[A-Z
 const OrganizationName = Schema.String.check(Schema.isPattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/));
 
 /** The repository the Worker variables `SKILLS_REPOSITORY` and `SKILLS_REPOSITORY_ORGANIZATION` name; none unless both are set and valid. */
-export const getSkillsRepository = (input: { readonly repository: string | undefined; readonly organization: string | undefined }): Option.Option<SkillsRepository> =>
+export const getSkillsRepository = (input: {
+  readonly maybeRepository: Option.Option<string>;
+  readonly maybeOrganization: Option.Option<string>;
+}): Option.Option<SkillsRepository> =>
   Option.map(
     Option.all({
-      repository: Schema.decodeUnknownOption(RepositoryName)(input.repository),
-      organization: Schema.decodeUnknownOption(OrganizationName)(input.organization),
+      repository: Option.flatMap(input.maybeRepository, Schema.decodeUnknownOption(RepositoryName)),
+      organization: Option.flatMap(input.maybeOrganization, Schema.decodeUnknownOption(OrganizationName)),
     }),
     ({ repository, organization }) => ({ repository, organization }),
   );
@@ -39,39 +42,48 @@ export const getSkillsRepository = (input: { readonly repository: string | undef
 const CommitSha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/));
 
 /** `PUT /skills-repository/head`: the head the daemon last read here (null before any) and the one it saw on the repository. */
-const HeadReport = Schema.fromJsonString(Schema.Struct({ from: Schema.NullOr(CommitSha), to: CommitSha }));
+const HeadReport = Schema.fromJsonString(Schema.Struct({ from: Schema.OptionFromNullOr(CommitSha), to: CommitSha }));
+
+const SkillsRepositoryHeadSchema = Schema.Struct({
+  sha: Schema.String,
+  reportedAt: Schema.Finite,
+});
 
 /** The latest commit as daemons reported it. */
-export interface SkillsRepositoryHead {
-  readonly sha: string;
-  /** When the head moved to it, in milliseconds. */
-  readonly reportedAt: number;
-}
+export type SkillsRepositoryHead = typeof SkillsRepositoryHeadSchema.Type;
 
 /** `GET /skills-repository`: the repository, the organization that reaches it, and its latest commit (null before the first report). */
-export interface SkillsRepositoryState extends SkillsRepository {
-  readonly head: SkillsRepositoryHead | null;
-}
+export const SkillsRepositoryStateSchema = Schema.Struct({
+  repository: Schema.String,
+  organization: Schema.String,
+  head: Schema.OptionFromNullOr(SkillsRepositoryHeadSchema),
+});
+export type SkillsRepositoryState = typeof SkillsRepositoryStateSchema.Type;
+const encodeSkillsRepositoryState = Schema.encodeSync(SkillsRepositoryStateSchema);
 
 /** `PUT /skills-repository/head`: whether the report moved the head, and the head after it. */
-export interface HeadReported {
-  readonly moved: boolean;
-  readonly head: SkillsRepositoryHead | null;
-}
+export const HeadReportedSchema = Schema.Struct({
+  moved: Schema.Boolean,
+  head: Schema.OptionFromNullOr(SkillsRepositoryHeadSchema),
+});
+export type HeadReported = typeof HeadReportedSchema.Type;
+const encodeHeadReported = Schema.encodeSync(HeadReportedSchema);
 
 const heads = skillsRepositoryHeads;
 
-/** The latest commit recorded for `repository`, or null before the first report. */
-export async function readHead(db: D1Database, repository: SkillsRepository): Promise<SkillsRepositoryHead | null> {
-  const row = await firstRow(db, Query.select({ sha: heads.sha, reported_at: heads.reported_at }).pipe(
-    Query.from(heads), Query.where(Query.eq(heads.repository, repository.repository))));
-  return row === undefined ? null : { sha: row.sha, reportedAt: row.reported_at };
+/** The latest commit recorded for `repository`, or none before the first report. */
+export async function readHead(db: D1Database, repository: SkillsRepository): Promise<Option.Option<SkillsRepositoryHead>> {
+  const maybeRow = await firstRow(
+    db,
+    Query.select({ sha: heads.sha, reported_at: heads.reported_at }).pipe(Query.from(heads), Query.where(Query.eq(heads.repository, repository.repository))),
+  );
+  return Option.map(maybeRow, (row) => ({ sha: row.sha, reportedAt: row.reported_at }));
 }
 
 /** `GET /skills-repository`. */
 export async function getState(db: D1Database, repository: SkillsRepository): Promise<Response> {
-  const state: SkillsRepositoryState = { ...repository, head: await readHead(db, repository) };
-  return json(state);
+  const maybeHead = await readHead(db, repository);
+  return json(encodeSkillsRepositoryState({ ...repository, head: maybeHead }));
 }
 
 /**
@@ -89,20 +101,30 @@ export async function reportHead(input: {
   readonly announceChanged: () => Promise<void>;
 }): Promise<Response> {
   const maybeReport = Schema.decodeUnknownOption(HeadReport)(await input.request.text());
-  if (Option.isNone(maybeReport)) return json({ error: "send {\"from\": <the head last read, or null>, \"to\": <the head seen>}, each a full commit id" }, 400);
-  const { from, to } = maybeReport.value;
+  if (Option.isNone(maybeReport)) {
+    return json({ error: 'send {"from": <the head last read, or null>, "to": <the head seen>}, each a full commit id' }, 400);
+  }
+  const { from: maybeFrom, to } = maybeReport.value;
   const repository = input.repository.repository;
-  const moved = from === to ? [] : await rows(input.db, from === null
-    ? Query.upsert(heads, { repository, sha: to, reported_at: input.now, reported_by_key: input.machineKey }, ["repository"]).pipe(
-      Query.returning({ sha: heads.sha }))
-    : Query.update(heads, { sha: to, reported_at: input.now, reported_by_key: input.machineKey }).pipe(
-      Query.where(Query.and(Query.eq(heads.repository, repository), Query.eq(heads.sha, from))),
-      Query.returning({ sha: heads.sha })));
+  const moved = Option.contains(maybeFrom, to)
+    ? []
+    : await rows(
+        input.db,
+        Option.match(maybeFrom, {
+          onNone: () =>
+            Query.upsert(heads, { repository, sha: to, reported_at: input.now, reported_by_key: input.machineKey }, ["repository"]).pipe(
+              Query.returning({ sha: heads.sha }),
+            ),
+          onSome: (from) =>
+            Query.update(heads, { sha: to, reported_at: input.now, reported_by_key: input.machineKey }).pipe(
+              Query.where(Query.and(Query.eq(heads.repository, repository), Query.eq(heads.sha, from))),
+              Query.returning({ sha: heads.sha }),
+            ),
+        }),
+      );
   if (moved.length > 0) {
     await input.announceChanged();
-    const reported: HeadReported = { moved: true, head: { sha: to, reportedAt: input.now } };
-    return json(reported);
+    return json(encodeHeadReported({ moved: true, head: Option.some({ sha: to, reportedAt: input.now }) }));
   }
-  const reported: HeadReported = { moved: false, head: await readHead(input.db, input.repository) };
-  return json(reported);
+  return json(encodeHeadReported({ moved: false, head: await readHead(input.db, input.repository) }));
 }

@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import { parsePipelineContext, type PipelineContext } from "./pipeline-context";
 
 export interface DeployTask {
@@ -40,7 +41,7 @@ export function deployPlan(context: PipelineContext): UnifiedDeployPlan {
 
 if (import.meta.main) {
   try {
-    const context = parsePipelineContext(process.env.JIVE_PIPELINE_CONTEXT);
+    const context = parsePipelineContext(Option.fromUndefinedOr(process.env["JIVE_PIPELINE_CONTEXT"]));
     process.stdout.write(`${JSON.stringify(deployPlan(context))}\n`);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
