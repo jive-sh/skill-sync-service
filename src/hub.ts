@@ -489,8 +489,8 @@ export class Hub extends DurableObject<Env> {
       // Preferences may have changed while this machine was away; it gets them before anything else.
       send(server, { type: "prefs", folders: await prefsFor(this.env, attachment.machineKey) });
       this.ctx.waitUntil(this.comments.start(attachment));
-      // A machine that just signed in has its first token row now.
-      await this.invalidate(["device_tokens"]);
+      // A machine that just signed in has its first machine and token rows now.
+      await this.invalidate(["device_tokens", "machines"]);
       await this.broadcast(Option.none());
     } else {
       // A page being opened reads everything, so nothing a write forgot to name can stay stale past a reload.
