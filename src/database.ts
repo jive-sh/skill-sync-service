@@ -100,6 +100,7 @@ const sessionFirstReportsColumns = Table.make("session_first_reports", {
   session_id: Column.text(),
   machine_key: Column.text(),
   reported_at: Column.int(),
+  shared: Column.int().pipe(Column.default(Query.literal(0))),
 });
 export const sessionFirstReports = PrimaryKey.make(sessionFirstReportsColumns, [
   sessionFirstReportsColumns.columns.tool,

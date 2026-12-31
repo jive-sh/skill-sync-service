@@ -23,24 +23,10 @@ import {
 } from "@jive-sh/skill-sync";
 import { Option, Predicate, Schema } from "effect";
 import { Function, Query, Table } from "effect-qb";
-import { Query as SqliteQuery } from "effect-qb/sqlite";
+import { saveAccountReadings, SHARED_FIRST_REPORTS } from "./account-readings";
 import { decodeAttachment, DiscordBotSchema, encodeAttachment, type Attachment, type DaemonAttachment } from "./attachment";
 import { CommentDelivery } from "./comments/delivery";
-import {
-  accountReadings,
-  batch,
-  deviceTokens,
-  files,
-  firstRow,
-  folders,
-  machineRefinements,
-  machines,
-  rows,
-  sessionFirstReports,
-  skills,
-  sqlOf,
-  syncedSkills,
-} from "./database";
+import { accountReadings, deviceTokens, files, firstRow, folders, machineRefinements, machines, rows, skills, sqlOf, syncedSkills } from "./database";
 import type { Env } from "./env";
 import { renameMachine } from "./machines";
 import { WorkflowHub } from "./mcp";
@@ -71,10 +57,6 @@ const DIST_TAGS_URL = "https://registry.npmjs.org/-/package/@jive-sh/skill-sync/
 const PUBLISHED_TTL_MS = 60_000;
 /** After a failed lookup, sooner than that, but not on every snapshot: each one would wait out the timeout. */
 const PUBLISHED_RETRY_MS = 10_000;
-/** Longer than any tool's 30-day period, so a session still counted keeps its first reporter. */
-const SESSION_FIRST_REPORT_KEPT_MS = 45 * 24 * 60 * 60 * 1000;
-/** Rows of `session_first_reports` to one insert: 4 bound parameters a row, under D1's 100 a statement. */
-const FIRST_REPORTS_PER_STATEMENT = 24;
 
 /**
  * The tables a dashboard snapshot is built from, each with the query that reads it. Every write to one of
@@ -117,11 +99,8 @@ const SNAPSHOT_QUERIES = {
     usage: accountReadings.usage,
     reported_at: accountReadings.reported_at,
   }).pipe(Query.from(accountReadings)),
-  session_first_reports: Query.select({
-    tool: sessionFirstReports.tool,
-    session_id: sessionFirstReports.session_id,
-    machine_key: sessionFirstReports.machine_key,
-  }).pipe(Query.from(sessionFirstReports)),
+  // Only sessions on more than one machine: the only ones whose first reporter changes what a dashboard shows.
+  session_first_reports: SHARED_FIRST_REPORTS,
 };
 
 export type SnapshotTable = keyof typeof SNAPSHOT_QUERIES;
@@ -554,15 +533,15 @@ export class Hub extends DurableObject<Env> {
         const rawAccounts: unknown = "accounts" in message ? message["accounts"] : [];
         const usage = accountsFrom(rawAccounts);
         const sent = Array.isArray(rawAccounts) ? rawAccounts.length : 0;
-        const { firstReportsChanged, newSessions } = await this.saveUsage(attachment.machineKey, usage);
+        const saved = await saveAccountReadings(this.env.DB, { machineKey: attachment.machineKey, usage, now: Date.now() });
         // What was kept and dropped, so whether a daemon's accounts reach the dashboard shows in the logs.
         const versionLabel = Option.getOrElse(attachment.version, () => "version unknown");
         console.log(
           `usage from the machine with key ${attachment.machineKey} (${versionLabel}): ${usage.length} accounts kept, ${sent - usage.length} dropped, ` +
-            `${newSessions} sessions not recorded before; ` +
+            `${saved.newSessions} sessions it had not reported before; ` +
             usage.map(describeUsage).join(", "),
         );
-        await this.invalidate(firstReportsChanged ? ["account_readings", "session_first_reports"] : ["account_readings"]);
+        await this.invalidate(saved.sharedFirstReportsChanged ? ["account_readings", "session_first_reports"] : ["account_readings"]);
         await this.broadcast(Option.none());
         return;
       }
@@ -719,69 +698,6 @@ export class Hub extends DurableObject<Env> {
       await this.invalidate(["machines"]);
       await this.broadcast(Option.none());
     }
-  }
-
-  /**
-   * The machine's latest reading of each account, replacing the last one; a folder it no longer sends is
-   * gone from the machine, so its row goes too. Each session it is the first to report is recorded as
-   * first reported by it, which decides where a session copied to another machine counts (`groupAccounts`).
-   *
-   * Only sessions not yet recorded are sent to D1: a daemon reports every session of the last 30 days each time a
-   * figure changes, and checking each against the table cost a row read per session per report.
-   */
-  private async saveUsage(
-    machineKey: string,
-    usage: ReadonlyArray<AccountUsage>,
-  ): Promise<{ readonly firstReportsChanged: boolean; readonly newSessions: number }> {
-    const now = Date.now();
-    const tableMap = await this.tableRows(["session_first_reports"]);
-    const recorded = Option.getOrElse(SNAPSHOT_ROW_DECODERS.session_first_reports(tableRowsOf(tableMap, "session_first_reports")), () => []);
-    const known = new Set(recorded.map((row) => sessionKey({ tool: row.tool, id: row.session_id })));
-    const sessions = usage
-      .flatMap((account) =>
-        account.local.state === "spend" || account.local.state === "tokens"
-          ? account.local.sessions.map((session) => ({ tool: account.tool, id: session.id }))
-          : [],
-      )
-      .filter((session) => !known.has(sessionKey(session)));
-    // Several sessions to a statement, as many as D1's limit of 100 bound parameters takes at 4 a row.
-    const firstReportRows = sessions.map((session) => ({ tool: session.tool, session_id: session.id, machine_key: machineKey, reported_at: now }));
-    const firstReports = [
-      ...chunks(firstReportRows, FIRST_REPORTS_PER_STATEMENT).map((chunk) =>
-        Query.insert(sessionFirstReports).pipe(
-          Query.from(Query.values(chunk)),
-          SqliteQuery.onConflict(["tool", "session_id"], {
-            update: { reported_at: sessionFirstReports.reported_at },
-            where: Query.eq(Query.literal(1), Query.literal(0)),
-          }),
-          Query.returning({ tool: sessionFirstReports.tool }),
-        ),
-      ),
-      // Past every tool's period, a session counts nowhere, so who reported it first no longer matters.
-      Query.delete(sessionFirstReports).pipe(
-        Query.where(Query.lt(sessionFirstReports.reported_at, now - SESSION_FIRST_REPORT_KEPT_MS)),
-        Query.returning({ tool: sessionFirstReports.tool }),
-      ),
-    ];
-    // At most `MAX_ACCOUNTS` homes, so the list of them fits in one statement.
-    const homes = usage.map((account) => account.home);
-    const changed = await batch(this.env.DB, [
-      ...firstReports,
-      isNonEmpty(homes)
-        ? Query.delete(accountReadings).pipe(
-            Query.where(Query.and(Query.eq(accountReadings.machine_key, machineKey), Query.notIn(accountReadings.home, ...homes))),
-          )
-        : Query.delete(accountReadings).pipe(Query.where(Query.eq(accountReadings.machine_key, machineKey))),
-      ...usage.map((account) =>
-        Query.upsert(
-          accountReadings,
-          { machine_key: machineKey, home: account.home, usage: JSON.stringify(account), reported_at: now },
-          ["machine_key", "home"],
-          { usage: Query.excluded(accountReadings.usage), reported_at: Query.excluded(accountReadings.reported_at) },
-        ),
-      ),
-    ]);
-    return { firstReportsChanged: changed.slice(0, firstReports.length).some((count) => count > 0), newSessions: sessions.length };
   }
 
   /** Every machine's last refinement report, as dashboards are sent them. */
@@ -1146,16 +1062,3 @@ function parseFiles(rawJson: string): FileHash[] {
   const parsed = Option.getOrElse(Schema.decodeUnknownOption(Schema.Array(FileHashEntrySchema))(JSON.parse(rawJson)), () => []);
   return parsed.map((file) => (typeof file === "string" ? { path: file, hash: "" } : file));
 }
-
-/** `list` in runs of `size`, the last one shorter. */
-const chunks = <A>(list: ReadonlyArray<A>, size: number): Array<[A, ...A[]]> => {
-  const runs: Array<[A, ...A[]]> = [];
-  for (let start = 0; start < list.length; start += size) {
-    const slice = list.slice(start, start + size);
-    const maybeFirst = Option.fromUndefinedOr(slice[0]);
-    if (Option.isSome(maybeFirst)) runs.push([maybeFirst.value, ...slice.slice(1)]);
-  }
-  return runs;
-};
-
-const isNonEmpty = <A>(list: A[]): list is [A, ...A[]] => list.length > 0;

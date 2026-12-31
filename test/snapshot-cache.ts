@@ -107,9 +107,9 @@ function tablesReadSince(from: number): string[][] {
   );
 }
 
-/** How many sessions each usage report logged after `from` sent to D1 as not recorded before. */
+/** How many sessions each usage report logged after `from` sent to D1 as ones its machine had not reported before. */
 function newSessionsSince(from: number): number[] {
-  return [...log.slice(from).matchAll(/(\d+) sessions not recorded before/g)].map((match) =>
+  return [...log.slice(from).matchAll(/(\d+) sessions it had not reported before/g)].map((match) =>
     Number(Option.getOrElse(Option.fromUndefinedOr(match[1]), () => "0")),
   );
 }
@@ -178,21 +178,22 @@ test("an open dashboard's first snapshot reads every table, and a usage report t
   let from = log.length;
   machine.send(usage(["s1", "s2"], 1));
   await settled();
-  expect(tablesReadSince(from)).toEqual([["account_readings", "session_first_reports"]]);
+  // New sessions on one machine alone: dashboards read no first report of theirs, so the sessions table is not read.
+  expect(tablesReadSince(from)).toEqual([["account_readings"]]);
   expect(newSessionsSince(from)).toEqual([2]);
 
-  // The same sessions again with a new figure: nothing new to record, so the sessions table is not read again.
+  // The same sessions again with a new figure: nothing new to record.
   from = log.length;
   machine.send(usage(["s1", "s2"], 2));
   await settled();
   expect(tablesReadSince(from)).toEqual([["account_readings"]]);
   expect(newSessionsSince(from)).toEqual([0]);
 
-  // One new session: recorded, so the sessions table is read once more.
+  // One new session: recorded, and still on one machine alone, so the sessions table is not read either.
   from = log.length;
   machine.send(usage(["s1", "s2", "s3"], 3));
   await settled();
-  expect(tablesReadSince(from)).toEqual([["account_readings", "session_first_reports"]]);
+  expect(tablesReadSince(from)).toEqual([["account_readings"]]);
   expect(newSessionsSince(from)).toEqual([1]);
   const maybeLast = Option.fromUndefinedOr(page.snapshots.at(-1));
   const maybeFirstAccount = Option.flatMap(maybeLast, (snapshot) => Option.fromUndefinedOr(snapshot.accounts[0]));
