@@ -146,6 +146,14 @@ export const machineSessions = Table.make("machine_sessions", {
   ended_at: Column.int().pipe(Column.nullable),
 });
 
+/** The latest commit of each skills repository, as daemons reported it (`skills-repository.ts`). */
+export const skillsRepositoryHeads = Table.make("skills_repository_heads", {
+  repository: Column.text().pipe(Column.primaryKey),
+  sha: Column.text(),
+  reported_at: Column.int(),
+  reported_by_key: Column.text(),
+});
+
 /*
  * The hub's own tables, in its Durable Object's SQLite storage. The hub creates them as it starts, from these
  * declarations (`Query.createTable`), since a Durable Object has no migrations.

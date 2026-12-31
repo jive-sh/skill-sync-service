@@ -2,6 +2,7 @@ import {
   invalidPathReason, isSkillName, skillOf, type FoldersRequest, type FoldersResponse, type ListFilesResponse,
   type PutFileRequest, MACHINE_MISMATCH_STATUS,
 } from "@jive-sh/skill-sync";
+import { Option } from "effect";
 import { Function, Query, Table } from "effect-qb";
 import { Query as SqliteQuery } from "effect-qb/sqlite";
 import { isClaimed, loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
@@ -13,12 +14,15 @@ import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from ".
 import { prefsFor } from "./prefs";
 import { devSessionCookie, endSession, hasSession } from "./session";
 import { approveSignInRequest, claimSignInRequest, createSignInRequest, openSignInRequest } from "./sign-in-requests";
+import { getSkillsRepository, getState, reportHead } from "./skills-repository";
 import { json, sha256Bytes } from "./util";
 
 export { Hub } from "./hub";
 
 /**
- * The service behind skill-sync: a file index in D1, file contents in R2 addressed by hash.
+ * The service behind skill-sync. While the deployment names a skills repository (`skills-repository.ts`), daemons sync
+ * skill files through it with git, and this service only tracks its latest commit. Daemons that predate that, or a
+ * deployment that names none, sync through the file index in D1 and file contents in R2 addressed by hash.
  *
  * MCP clients authenticate to the hub with separate scoped credentials. A browser proves a passkey, which opens a session for itself and
  * approves a machine's sign-in request; the machine's daemon claims its device token (`sign-in-requests.ts`), starts
@@ -105,6 +109,14 @@ export default {
 
       if (method === "GET" && path === "/daemon") return await toHub(env, request, "daemon", { machineKey, deviceHash: caller.deviceHash });
       if (method === "POST" && path === "/folders") return await registerFolders(request, env, machineKey);
+      if (path === "/skills-repository" || path === "/skills-repository/head") {
+        const maybeRepository = getSkillsRepository({ repository: env.SKILLS_REPOSITORY, organization: env.SKILLS_REPOSITORY_ORGANIZATION });
+        if (Option.isNone(maybeRepository)) return json({ error: "this deployment names no skills repository: files sync through this service" }, 404);
+        if (method === "GET" && path === "/skills-repository") return await getState(env.DB, maybeRepository.value);
+        if (method === "PUT" && path === "/skills-repository/head") {
+          return await reportHead({ request, db: env.DB, repository: maybeRepository.value, machineKey, now: Date.now(), announceChanged: () => tellDaemonsChanged(env) });
+        }
+      }
       if (method === "GET" && path === "/files") return await listFiles(url, env);
       if (method === "GET" && path === "/skills") return await listSkills(env);
       if (method === "PUT" && path.startsWith("/skills/")) return await addSkill(path, env);
@@ -119,6 +131,11 @@ export default {
 
 /** One hub for the whole service: every machine and dashboard has to meet in the same place. */
 const hub = (env: Env) => env.HUB.get(env.HUB.idFromName("global"));
+
+/** Has the hub send `changed` to every connected daemon, so each syncs now rather than at its next poll. */
+async function tellDaemonsChanged(env: Env): Promise<void> {
+  await hub(env).fetch("https://hub/changed", { method: "POST" });
+}
 
 /** Tells the hub which tables a write changed, so open dashboards get a snapshot with the change. */
 async function refreshDashboards(env: Env, tables: ReadonlyArray<SnapshotTable>): Promise<void> {
@@ -313,7 +330,7 @@ async function putFile(request: Request, env: Env, machineKey: string): Promise<
   await markSkill(env, skillOf(path));
   // Every connected daemon syncs now rather than at its next poll — including the writer's, whose other
   // folders need the change too.
-  await hub(env).fetch("https://hub/changed", { method: "POST" });
+  await tellDaemonsChanged(env);
   return json({ ok: true });
 }
 
@@ -351,7 +368,7 @@ async function putFileIfHash(env: Env, machineKey: string, input: { readonly pat
     return json({ error: "the file does not hold the version named", currentHash: current?.hash ?? null, currentEditedAt: current?.edited_at ?? 0 }, 409);
   }
   await markSkill(env, skillOf(input.path));
-  await hub(env).fetch("https://hub/changed", { method: "POST" });
+  await tellDaemonsChanged(env);
   return json({ ok: true });
 }
 

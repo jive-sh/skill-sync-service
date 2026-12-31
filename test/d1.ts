@@ -21,19 +21,30 @@ export function migratedDatabase(input: { readonly before?: { readonly migration
 
 type Result = { readonly results: unknown[]; readonly meta: { readonly changes: number } };
 
+/** A statement the service ran, with how many rows it changed: what a test counts to see what a request costs. */
+export interface ExecutedStatement {
+  readonly sql: string;
+  readonly changes: number;
+}
+
 /** One statement, with its bound values. */
 class Statement {
-  constructor(private readonly db: Database, private readonly sql: string, private readonly values: SQLQueryBindings[] = []) {}
+  constructor(
+    private readonly db: Database, private readonly sql: string, private readonly values: SQLQueryBindings[] = [],
+    private readonly onExecuted?: (statement: ExecutedStatement) => void,
+  ) {}
 
   bind(...values: SQLQueryBindings[]): Statement {
-    return new Statement(this.db, this.sql, values);
+    return new Statement(this.db, this.sql, values, this.onExecuted);
   }
 
   /** Its rows, and how many rows it changed, as D1 reports a statement. */
   execute(): Result {
     const before = this.total();
     const results = this.db.query(this.sql).all(...this.values);
-    return { results, meta: { changes: this.total() - before } };
+    const changes = this.total() - before;
+    this.onExecuted?.({ sql: this.sql, changes });
+    return { results, meta: { changes } };
   }
 
   async run(): Promise<Result> { return this.execute(); }
@@ -64,10 +75,13 @@ export function storageSql(db: Database) {
   };
 }
 
-/** The part of D1's API the service uses, over `db`. A batch runs in one transaction and rolls back whole, as D1's does. */
-export function d1(db: Database) {
+/**
+ * The part of D1's API the service uses, over `db`. A batch runs in one transaction and rolls back whole, as D1's does.
+ * `onExecuted` is told of every statement run.
+ */
+export function d1(db: Database, onExecuted?: (statement: ExecutedStatement) => void) {
   return {
-    prepare: (sql: string) => new Statement(db, sql),
+    prepare: (sql: string) => new Statement(db, sql, [], onExecuted),
     batch: async (statements: ReadonlyArray<Statement>): Promise<Result[]> =>
       db.transaction(() => statements.map((statement) => statement.execute()))(),
   };

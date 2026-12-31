@@ -23,6 +23,14 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Hub"] }
   ],
+  // The GitHub repository daemons sync skills through, and the Jive organization whose key reaches it over SSH
+  // (`src/skills-repository.ts`). A daemon that reads them syncs skill files with git and never through this service.
+  "vars": {
+    "SKILLS_REPOSITORY": "ozyman42/skills",
+    "SKILLS_REPOSITORY_ORGANIZATION": "ozyman42"
+  },
+  // File contents by hash, for daemons that sync through this service: those that predate the skills repository, and each
+  // daemon's last sync through it before it moves to the repository.
   "r2_buckets": [
     { "binding": "CONTENT", "bucket_name": "jive-skill-sync-content" }
   ],

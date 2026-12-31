@@ -3,6 +3,12 @@ import type { Hub } from "./hub";
 export interface Env {
   /** Worker secret. Only operations can bind an organization source to a device. */
   readonly COMMENT_SOURCES?: string;
+  /**
+   * Worker variables, in `wrangler.jsonc`: the GitHub repository (`<owner>/<name>`) daemons sync skills through, and the
+   * Jive organization whose key reaches it over SSH (`skills-repository.ts`). Unset, daemons sync files through this service.
+   */
+  readonly SKILLS_REPOSITORY?: string;
+  readonly SKILLS_REPOSITORY_ORGANIZATION?: string;
   readonly DB: D1Database;
   readonly HUB: DurableObjectNamespace<Hub>;
   readonly CF_VERSION_METADATA: WorkerVersionMetadata;

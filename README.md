@@ -1,6 +1,61 @@
 # @jive-sh/skill-sync-service
 
-This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive.sh/) and syncs skills across computers.
+This Cloudflare Worker serves the [skill-sync dashboard](https://skill-sync.jive.sh/) and tells computers when their
+synced skills changed. The skills themselves live in a GitHub repository, which each daemon reads and writes with git
+([Track the skills repository](#track-the-skills-repository)).
+
+## Track the skills repository
+
+The deployment names one GitHub repository in `wrangler.jsonc`, with the Jive organization whose key reaches it over SSH:
+
+```jsonc
+"vars": { "SKILLS_REPOSITORY": "ozyman42/skills", "SKILLS_REPOSITORY_ORGANIZATION": "ozyman42" }
+```
+
+Its top-level folders holding a `SKILL.md` are the synced skills. The service holds no skill file for a daemon that
+syncs through it: it keeps only the latest commit on the repository's default branch, in the D1 table
+`skills_repository_heads` (one row per repository), and tells every daemon when it moves.
+
+1. `GET /skills-repository`, with a daemon's session, answers the repository, the organization and the latest commit,
+   or `"head": null` before the first report:
+
+   ```json
+   { "repository": "ozyman42/skills", "organization": "ozyman42", "head": { "sha": "<commit>", "reportedAt": 1798416000000 } }
+   ```
+
+2. The daemons are what see the repository: after each fetch or push, a daemon that saw another commit reports it with
+   `PUT /skills-repository/head` and `{ "from": "<the head it read>", "to": "<the head it saw>" }` (`from` is null before
+   the first report). The head moves only while it is still `from`, in one statement, so a daemon that read an older head
+   never moves it back. The answer is `{ "moved": true|false, "head": … }`, the head as it is after the report.
+3. When the head moves, the hub sends every connected daemon `changed`, and each fetches. A commit someone else makes
+   (the skill refinement workflow, an edit on GitHub) is found by the next daemon to fetch: every daemon fetches at least
+   every five minutes, and the first to see the commit reports it.
+
+No webhook and no credential is involved: git signs in through Jive on each computer, and the service never talks to
+GitHub. A report from a signed-in daemon is trusted for the commit it names; a wrong one only makes daemons fetch, since
+each reads what it writes from the repository itself. Without the two variables both routes answer 404 and daemons sync
+files through the service's file routes, as below.
+
+| | Worker requests | D1 | Hub requests |
+| --- | --- | --- | --- |
+| A report that moves the head | 1 | 1 statement by primary key | 1, to send `changed` |
+| A report that does not | 1 | 2 statements by primary key, none changing a row | 0 |
+| A read | 1 | 1 statement by primary key | 0 |
+
+Counted from the code and [D1's definitions](https://developers.cloudflare.com/d1/platform/pricing/#definitions), not
+measured on Cloudflare; `test/skills-repository.test.ts` fails if any grows. Each also makes the session check every
+daemon request makes.
+
+### The file routes, until every daemon syncs through the repository
+
+`GET /files`, `GET /content/<hash>`, `PUT /files`, `GET /skills` and `PUT /skills/<name>` keep working unchanged, over
+the D1 tables `files` and `synced_skills` and the R2 bucket `jive-skill-sync-content`. Daemons from before the
+repository use them, and each new daemon uses them once per folder: its last sync through the service before it moves
+the folder to the repository, which is also how the first daemon seeds the repository with the skills as the service
+holds them. Once every computer on the dashboard runs a daemon that syncs through the repository, a later release
+deletes the routes, the `files` table, the bucket (which holds every synced file's bytes, the credential
+`autonomous-skill-refinement/typesafe-api-key` included) and the dashboard's synced-list controls and per-file hashes,
+which daemons on the repository no longer update.
 
 ## Computers, keys and IDs
 

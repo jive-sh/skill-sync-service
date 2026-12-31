@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "The service behind @jive-sh/skill-sync: file index in D1, contents in R2, passkey login.",
+  "description": "The service behind @jive-sh/skill-sync: the skills repository's latest commit, passkey login, and the file index in D1 with contents in R2 for daemons that sync through it.",
   "devDependencies": {
     "@cfworker/json-schema": "4.1.9",
     "@cloudflare/workers-types": "^4.20250204.0",
@@ -32,7 +32,7 @@
   "scripts": {
     "jive:cicd:build:plan": "bun ci/build-plan.ts",
     "jive:cicd:build": "bun run build:client && wrangler deploy --dry-run --outdir dist",
-    "jive:cicd:audit": "tsc --noEmit -p ci/tsconfig.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p src/client/tsconfig.json && bun test ./test/no-raw-sql.test.ts ./test/cicd-plan.test.ts ./test/deploy.test.ts ./test/mcp.test.ts ./test/discord-invite.test.ts ./test/slack.test.ts ./test/comments.test.ts ./test/machines.test.ts ./test/pages.test.ts ./test/workflow-diagram.test.ts && bun test ./test/workflows-tab.test.ts --timeout 20000 && bun test ./test/workflow-gestures.test.ts --timeout 30000 && bun test ./test/accounts-tab.test.ts --timeout 30000",
+    "jive:cicd:audit": "tsc --noEmit -p ci/tsconfig.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p src/client/tsconfig.json && bun test ./test/no-raw-sql.test.ts ./test/cicd-plan.test.ts ./test/deploy.test.ts ./test/mcp.test.ts ./test/discord-invite.test.ts ./test/slack.test.ts ./test/comments.test.ts ./test/skills-repository.test.ts ./test/machines.test.ts ./test/pages.test.ts ./test/workflow-diagram.test.ts && bun test ./test/workflows-tab.test.ts --timeout 20000 && bun test ./test/workflow-gestures.test.ts --timeout 30000 && bun test ./test/accounts-tab.test.ts --timeout 30000",
     "jive:cicd:deploy:plan": "bun ci/deploy-plan.ts",
     "jive:cicd:upload-artifacts": "true",
     "jive:cicd:deploy": "bun run build:client && bun ci/deploy.ts",
