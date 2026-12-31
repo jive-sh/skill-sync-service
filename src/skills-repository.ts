@@ -6,7 +6,7 @@ import { json } from "./util";
 /**
  * The git repository daemons sync skills through, which this service only names and tracks: it holds the latest commit
  * on the repository's default branch, and tells every daemon when it moves. The skill files themselves never pass through
- * this service.
+ * this service, and the routes they once did answer 410 (`retiredFileRoute`).
  *
  * The daemons are what see the repository: each one reports the head it fetched or pushed. A report names the commit the
  * daemon last read here (`from`) and the one it saw (`to`); the head moves only while it is still `from`, so a daemon that
@@ -37,6 +37,26 @@ export const getSkillsRepository = (input: {
     }),
     ({ repository, organization }) => ({ repository, organization }),
   );
+
+/**
+ * The routes daemons before 0.55.0 synced skill files through, and every daemon's last sync of a folder before it moved
+ * to the repository: `GET /files`, `GET /content/<hash>`, `PUT /files`, `GET /skills` and `PUT /skills/<name>`. The
+ * service holds no skill file any more, so each answers `retiredFileRoute`, whatever the method.
+ */
+export const isRetiredFileRoute = (path: string): boolean =>
+  path === "/files" || path === "/skills" || path.startsWith("/skills/") || path.startsWith("/content/");
+
+/**
+ * The answer to a retired file route: 410, with one line saying where skill files sync now. A daemon shows the line as the
+ * reason its sync failed, and deletes nothing for it. It reads and writes nothing.
+ */
+export function retiredFileRoute(maybeRepository: Option.Option<SkillsRepository>): Response {
+  if (Option.isNone(maybeRepository)) return json({ error: "this service no longer syncs skill files: run `skill-sync upgrade`" }, 410);
+  return json(
+    { error: `skill files sync through the GitHub repository ${maybeRepository.value.repository}, not this service: run \`skill-sync upgrade\`` },
+    410,
+  );
+}
 
 /** A full commit id: SHA-1 or SHA-256. */
 const CommitSha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/));

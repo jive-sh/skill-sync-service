@@ -11,15 +11,6 @@ import { Executor, Renderer } from "effect-qb/sqlite";
  * A column with a DEFAULT in the migrations declares the same default, so an insert may leave it out as the SQL did.
  */
 
-export const files = Table.make("files", {
-  path: Column.text().pipe(Column.primaryKey),
-  hash: Column.text().pipe(Column.nullable),
-  seq: Column.int(),
-  updated_at: Column.int(),
-  updated_by_key: Column.text(),
-  edited_at: Column.int().pipe(Column.default(Query.literal(0))),
-});
-
 export const credentials = Table.make("credentials", {
   credential_id: Column.text().pipe(Column.primaryKey),
   public_key: Column.text(),
@@ -58,17 +49,10 @@ export const sessions = Table.make("sessions", {
   expires_at: Column.int(),
 });
 
-export const syncedSkills = Table.make("synced_skills", {
-  skill: Column.text().pipe(Column.primaryKey),
-  added_at: Column.int(),
-  deleted_at: Column.int().pipe(Column.nullable),
-});
-
 const skillsColumns = Table.make("skills", {
   machine_key: Column.text(),
   folder: Column.text(),
   skill: Column.text(),
-  files: Column.text().pipe(Column.default(Query.literal("[]"))),
 });
 export const skills = PrimaryKey.make(skillsColumns, [skillsColumns.columns.machine_key, skillsColumns.columns.folder, skillsColumns.columns.skill]);
 

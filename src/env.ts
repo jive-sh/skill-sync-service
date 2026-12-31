@@ -5,7 +5,6 @@ export interface Env {
   readonly DB: D1Database;
   readonly HUB: DurableObjectNamespace<Hub>;
   readonly CF_VERSION_METADATA: WorkerVersionMetadata;
-  readonly CONTENT: R2Bucket;
 }
 
 const CommentSourcesEnv = Schema.Struct({ COMMENT_SOURCES: Schema.String });
@@ -26,7 +25,7 @@ export const devTokenOf = (env: Env): Option.Option<string> => Option.map(Schema
 
 /**
  * Worker variables, in `alchemy.run.ts`: the GitHub repository (`<owner>/<name>`) daemons sync skills through, and the
- * Jive organization whose key reaches it over SSH (`skills-repository.ts`). Unset, daemons sync files through this service.
+ * Jive organization whose key reaches it over SSH (`skills-repository.ts`). Unset, no skill files sync.
  */
 export const skillsRepositoryVarsOf = (env: Env): { readonly maybeRepository: Option.Option<string>; readonly maybeOrganization: Option.Option<string> } => ({
   maybeRepository: Option.map(Schema.decodeUnknownOption(SkillsRepositoryEnv)(env), ({ SKILLS_REPOSITORY }) => SKILLS_REPOSITORY),

@@ -12,9 +12,9 @@ The deployment names one GitHub repository in `wrangler.jsonc`, with the Jive or
 "vars": { "SKILLS_REPOSITORY": "ozyman42/skills", "SKILLS_REPOSITORY_ORGANIZATION": "ozyman42" }
 ```
 
-Its top-level folders holding a `SKILL.md` are the synced skills. The service holds no skill file for a daemon that
-syncs through it: it keeps only the latest commit on the repository's default branch, in the D1 table
-`skills_repository_heads` (one row per repository), and tells every daemon when it moves.
+Its top-level folders holding a `SKILL.md` are the synced skills. The service holds no skill file and no list of
+skills: it keeps only the latest commit on the repository's default branch, in the D1 table `skills_repository_heads`
+(one row per repository), and tells every daemon when it moves.
 
 1. `GET /skills-repository`, with a daemon's session, answers the repository, the organization and the latest commit,
    or `"head": null` before the first report:
@@ -33,8 +33,8 @@ syncs through it: it keeps only the latest commit on the repository's default br
 
 No webhook and no credential is involved: git signs in through Jive on each computer, and the service never talks to
 GitHub. A report from a signed-in daemon is trusted for the commit it names; a wrong one only makes daemons fetch, since
-each reads what it writes from the repository itself. Without the two variables both routes answer 404 and daemons sync
-files through the service's file routes, as below.
+each reads what it writes from the repository itself. Without the two variables both routes answer 404 and no skill
+files sync.
 
 | | Worker requests | D1 | Hub requests |
 | --- | --- | --- | --- |
@@ -46,16 +46,35 @@ Counted from the code and [D1's definitions](https://developers.cloudflare.com/d
 measured on Cloudflare; `test/skills-repository.test.ts` fails if any grows. Each also makes the session check every
 daemon request makes.
 
-### The file routes, until every daemon syncs through the repository
+### The retired file routes
 
-`GET /files`, `GET /content/<hash>`, `PUT /files`, `GET /skills` and `PUT /skills/<name>` keep working unchanged, over
-the D1 tables `files` and `synced_skills` and the R2 bucket `jive-skill-sync-content`. Daemons from before the
-repository use them, and each new daemon uses them once per folder: its last sync through the service before it moves
-the folder to the repository, which is also how the first daemon seeds the repository with the skills as the service
-holds them. Once every computer on the dashboard runs a daemon that syncs through the repository, a later release
-deletes the routes, the `files` table, the bucket (which holds every synced file's bytes, the credential
-`autonomous-skill-refinement/typesafe-api-key` included) and the dashboard's synced-list controls and per-file hashes,
-which daemons on the repository no longer update.
+Daemons before 0.55.0 synced files through `GET /files`, `GET /content/<hash>` and `PUT /files`, and kept the synced
+list with `GET /skills` and `PUT /skills/<name>`. Each of those routes now answers HTTP 410 to any caller, signed in or
+not. It reads and writes nothing, and its answer is one line naming the repository:
+
+```json
+{ "error": "skill files sync through the GitHub repository ozyman42/skills, not this service: run `skill-sync upgrade`" }
+```
+
+A daemon from before 0.55.0 then shows the folder as needing attention, with that line. It keeps every local file and
+upgrades itself from npm within five minutes. A 0.55.0 daemon syncs each folder through the service one last time before
+it moves the folder to the repository, so a folder that had not moved yet needs a daemon that takes this 410 as a
+service holding nothing. Until then the 0.55.0 daemon shows that folder as needing attention on every sync.
+
+Migration `0006_remove_file_sync.sql` dropped these from D1:
+
+- the file index, `files`;
+- the synced list, `synced_skills`;
+- each folder's file paths and hashes, `skills.files`.
+
+`POST /folders` keeps each folder's skills by name only. It answers each enabled folder with an empty `skills` list,
+since which skills sync is for the repository to say. The dashboard lists each folder's skills by name, with no tick and
+no file hash.
+
+The R2 bucket `jive-skill-sync-content` is no longer bound to the Worker. Until someone empties and deletes it on the
+Cloudflare dashboard (R2, the bucket, Settings), it still holds the bytes of every file that synced through the service,
+including the credential `autonomous-skill-refinement/typesafe-api-key`. The deploy cannot delete it: its Cloudflare
+token carries only Workers Scripts Write and D1 Write.
 
 ## Computers, keys and IDs
 

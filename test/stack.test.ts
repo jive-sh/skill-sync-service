@@ -126,7 +126,7 @@ describe("alchemy.run.ts Cloudflare stack", () => {
     expect(bucket.jurisdiction).toBe("default");
   });
 
-  test("plans SkillSyncDb, ContentBucket, and the jive-skill-sync Worker offline with omitted domain", async () => {
+  test("plans SkillSyncDb and the jive-skill-sync Worker offline with omitted domain and no R2 bucket", async () => {
     process.env[JIVE_ALCHEMY_OFFLINE_STATE_ENV] = "1";
     const entrypoint = resolve(import.meta.dir, "..", "alchemy.run.ts");
     const planned = await Effect.runPromise(
@@ -142,7 +142,7 @@ describe("alchemy.run.ts Cloudflare stack", () => {
     );
 
     expect(planned.stack).toEqual({ name: "jive-skill-sync", stage: "test" });
-    expect(planned.resources.map((resource) => resource.fqn).sort()).toEqual(["ContentBucket", "JiveSkillSync", "SkillSyncDb"]);
+    expect(planned.resources.map((resource) => resource.fqn).sort()).toEqual(["JiveSkillSync", "SkillSyncDb"]);
 
     const maybeWorker = Option.fromUndefinedOr(planned.resources.find((resource) => resource.fqn === "JiveSkillSync"));
     expect(Option.isSome(maybeWorker)).toBeTrue();
@@ -155,7 +155,6 @@ describe("alchemy.run.ts Cloudflare stack", () => {
       expect(Option.isNone(maybeProps.value.props.domain)).toBeTrue();
       expect(Object.keys(maybeProps.value.props.env).sort()).toEqual([
         "CF_VERSION_METADATA",
-        "CONTENT",
         "DB",
         "HUB",
         "SKILLS_REPOSITORY",

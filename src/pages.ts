@@ -175,8 +175,9 @@ document.getElementById("go").onclick = async () => {
 /**
  * The dashboard, in three tabs kept in the address's hash so a reload stays on one:
  * - Accounts: a table of every Claude, Codex, Grok and Antigravity account on the running computers (`renderAccounts`).
- * - Skills & computers: the skills every enabled folder shares, and a tree of computers → skills folders (Claude's,
- *   Codex's and Grok's), each folder one line with its checkbox and counts, opening to its skills and their files.
+ * - Skills & computers: a tree of computers → skills folders (Claude's, Codex's and Grok's), each folder one line with
+ *   its checkbox, state and skill count, opening to the names of the skills it holds. Which skills sync is the skills
+ *   repository's to say, so nothing here lists or ticks them.
  * - Workflows: read-only diagrams from the selected computer, loaded on demand from /workflows.js.
  * - Skill refinement: each computer's skill refinement workflow, drawn by `@jive-sh/workflow-platform`'s dashboard
  *   (`client/refinement.tsx`, bundled to `/refinement.js` and loaded when the tab first opens).
@@ -204,9 +205,6 @@ export const dashboardPage = (version: string): Response =>
  details>summary{cursor:pointer;list-style-position:outside}
  .row{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap}
  .mono{font-family:ui-monospace,monospace;font-size:.88rem;word-break:break-all}
- ul.files{margin:.2rem 0 .4rem 1.4rem;padding:0;list-style:none} ul.files li{font-family:ui-monospace,monospace;font-size:.82rem;color:var(--muted)}
- .hash{margin-left:.6rem;font-family:ui-monospace,monospace;font-size:.78rem;padding:0 .3rem;border-radius:.25rem;border:1px solid var(--line)}
- .hash.same{color:var(--ok)} .hash.differs{color:var(--warn);border-color:currentColor}
  .rename{font-size:.75rem;padding:.05rem .5rem;margin-left:.2rem}
  .head input{font:inherit;font-size:1rem;padding:.1rem .3rem;border-radius:.3rem;border:1px solid var(--line);background:var(--bg);color:inherit}
  .dot{width:.6rem;height:.6rem;border-radius:50%;background:var(--muted);display:inline-block;align-self:center}
@@ -214,10 +212,7 @@ export const dashboardPage = (version: string): Response =>
  .machine>.head{font-weight:600;font-size:1.05rem}
  .folder{border-top:1px solid var(--line);padding:.6rem 0 .3rem}
  .skills{margin:.4rem 0 0 1.6rem}
- .skills>details{margin:.3rem 0} .skills>details>.skill{margin-left:1.2rem}
  .skill{padding:.15rem 0}
- .badge{font-size:.75rem;padding:.05rem .45rem;border-radius:1rem;border:1px solid var(--line);color:var(--muted)}
- .badge.synced{color:var(--ok);border-color:currentColor} .badge.local{color:var(--fg)}
  .state{font-size:.85rem} .ok{color:var(--ok)} .warn{color:var(--warn)}
  @keyframes spin{to{transform:rotate(360deg)}}
  .empty{color:var(--muted);font-size:.9rem;margin:.3rem 0}
@@ -249,7 +244,7 @@ export const dashboardPage = (version: string): Response =>
  <button role="tab" data-tab="accounts">Accounts</button><button role="tab" data-tab="computers">Skills &amp; computers</button><button role="tab" data-tab="refinement">Skill refinement</button><button role="tab" data-tab="workflows">Workflows</button>
 </nav>
 <section id="tab-accounts" role="tabpanel"><div id="accounts"></div></section>
-<section id="tab-computers" role="tabpanel" hidden><h2>Synced skills</h2><div id="skills"></div><h2>Computers</h2><div id="machines"></div></section>
+<section id="tab-computers" role="tabpanel" hidden><h2>Computers</h2><div id="machines"></div></section>
 <section id="tab-refinement" role="tabpanel" hidden><div id="refinement"><p class="empty">Loading…</p></div></section>
 <section id="tab-workflows" role="tabpanel" hidden><div id="workflows"><p class="empty">Loading…</p></div></section>
 </main><script type="module">
@@ -272,27 +267,14 @@ const ago = (at) => {
   return Math.round(s / 86400) + " d ago";
 };
 /** Which <details> are open, by key, so a re-render on every snapshot does not collapse them. */
-/** Each <details> the user has toggled, by key; ones never toggled use their default. */
+/** Each <details> the user has toggled, by key; ones never toggled start closed. */
 const toggled = new Map();
-const details = (key, summary, ...body) => section(key, false, summary, ...body);
-const section = (key, openByDefault, summary, ...body) => {
+const details = (key, summary, ...body) => {
   const node = el("details", {}, el("summary", {}, ...summary), ...body);
-  node.open = toggled.get(key) ?? openByDefault;
+  node.open = toggled.get(key) ?? false;
   node.ontoggle = () => { toggled.set(key, node.open); };
   return node;
 };
-/**
- * Files with the first 8 characters of their SHA-256. Given the synced copy's hashes, a folder's file is
- * marked green when it is the synced version and amber when it differs, with the full hash on hover.
- */
-const fileList = (files, synced) => el("ul", { class: "files" }, ...files.map((file) => {
-  const reference = synced?.get(file.path);
-  const tone = !reference || !file.hash ? "" : reference === file.hash ? " same" : " differs";
-  return el("li", {}, file.path,
-    file.hash ? el("span", { class: "hash" + tone, title: file.hash + (tone === " differs" ? " (synced: " + reference + ")" : "") },
-      file.hash.slice(0, 8)) : null,
-    tone === " differs" ? el("span", { class: "warn small" }, " differs from synced") : null);
-}));
 // People see a machine by its ID, never its key: a machine with no ID (or none the snapshot names) reads "No ID".
 const NO_ID = "No ID";
 const nameOf = (machine) => snapshot?.machineIds[machine] ?? NO_ID;
@@ -331,29 +313,7 @@ function folderState(machine, folder) {
   return ["in sync", "ok"];
 }
 
-function skillBadge(skill) {
-  if (skill.synced && skill.local) return ["synced", "synced"];
-  if (skill.synced) return ["synced · arriving", "synced"];
-  if (skill.local) return ["local to this folder", "local"];
-  return ["shared, not taken", ""];
-}
-
-function renderSkills() {
-  const shared = new Map(snapshot.skills.map((skill) => [skill.name, skill]));
-  document.getElementById("skills").replaceChildren(snapshot.skills.length === 0
-    ? el("p", { class: "empty" }, "No skills are synced yet. Check one in a folder below.")
-    : el("div", { class: "card" }, ...snapshot.skills.map((skill) => {
-        // A skill ticked a moment ago has no files on the server until its folder pushes them.
-        const latest = skill.files.reduce((a, b) => (a === undefined || b.editedAt > a.editedAt ? b : a), undefined);
-        return details("skill:" + skill.name,
-          [el("strong", {}, skill.name), " ", el("span", { class: "muted small" },
-            latest === undefined ? "arriving" : skill.files.length + " file" + (skill.files.length === 1 ? "" : "s") + " · last edited on " + nameOf(latest.updatedByKey) + " " + ago(latest.editedAt))],
-          fileList(skill.files));
-      })));
-  return shared;
-}
-
-function renderMachines(shared) {
+function renderMachines() {
   const root = document.getElementById("machines");
   root.replaceChildren(...(snapshot.machines.length === 0 ? [el("p", { class: "empty" }, "No computers yet. Run skill-sync login on one.")] : []),
     ...snapshot.machines.map((machine) => el("section", { class: "card machine" + (machine.online ? " online" : "") },
@@ -369,45 +329,17 @@ function renderMachines(shared) {
         const box = el("input", { type: "checkbox", "aria-label": "Sync " + folder.path });
         box.checked = folder.enabled;
         box.onchange = () => socket?.send(JSON.stringify({ type: "setFolder", machineKey: machine.key, path: folder.path, enabled: box.checked }));
-        const synced = folder.skills.filter((skill) => skill.synced);
-        const local = folder.skills.filter((skill) => !skill.synced);
-        const differ = synced.filter((skill) => skill.local && differsFromShared(skill, shared)).length;
-        // One line per folder: its checkbox, where it is, its state and its counts; its skills and files open below it.
+        const count = folder.skills.length;
+        // One line per folder: its checkbox, where it is, its state and its skill count; the skills' names open below it.
         return el("div", { class: "folder" }, details(machine.key + "|" + folder.path,
           [box, el("span", { class: "mono", title: folder.path }, tilde(folder.path)), el("span", { class: "state " + tone }, text),
-            el("span", { class: "muted small" }, synced.length + " synced · " + local.length + " not synced"),
-            differ > 0 ? el("span", { class: "warn small" }, "△ " + differ + " differ" + (differ === 1 ? "s" : "")) : null,
+            el("span", { class: "muted small" }, count + " skill" + (count === 1 ? "" : "s")),
             folder.lastActivity ? el("span", { class: "muted small", title: folder.lastActivity }, "last change " + stamp(folder.lastActivityAt)) : null],
-          folder.enabled ? el("div", { class: "skills" },
-            // Synced open, not synced closed: the second is usually the long list. Ticking a skill moves
-            // it across once the hub confirms, because both lists are rebuilt from every snapshot.
-            section(machine.key + "|" + folder.path + "|synced", true,
-              [el("strong", {}, "Synced"), " ", el("span", { class: "muted small" }, "(" + synced.length + ")")],
-              ...synced.map(skillRow)),
-            section(machine.key + "|" + folder.path + "|local", false,
-              [el("strong", {}, "Not synced"), " ", el("span", { class: "muted small" }, "(" + local.length + ")")],
-              ...local.map(skillRow))) : el("p", { class: "empty" }, "Tick the folder to sync its skills.")));
-
-        function skillRow(skill) {
-          const [label, kind] = skillBadge(skill);
-          const skillBox = el("input", { type: "checkbox", "aria-label": "Sync " + skill.name + " on every machine" });
-          skillBox.checked = skill.synced;
-          skillBox.onchange = () => socket?.send(JSON.stringify({ type: "setSkill", skill: skill.name, synced: skillBox.checked }));
-          const sharedFiles = shared.get(skill.name)?.files ?? [];
-          const files = skill.local ? skill.files : sharedFiles;
-          const reference = skill.local ? new Map(sharedFiles.map((file) => [file.path, file.hash])) : undefined;
-          return el("div", { class: "skill" }, details(machine.key + "|" + folder.path + "|" + skill.name,
-            [skillBox, " ", el("span", { class: "mono" }, skill.name), " ", el("span", { class: "badge " + kind }, label)],
-            fileList(files, reference)));
-        }
+          folder.enabled
+            ? el("div", { class: "skills" }, ...folder.skills.map((skill) => el("div", { class: "skill mono" }, skill.name)))
+            : el("p", { class: "empty" }, "Tick the folder to sync its skills.")));
       }))));
 }
-
-/** True when a folder's copy of a synced skill has a file whose hash is not the synced one. */
-const differsFromShared = (skill, shared) => {
-  const reference = new Map((shared.get(skill.name)?.files ?? []).map((file) => [file.path, file.hash]));
-  return skill.files.some((file) => file.hash && reference.has(file.path) && reference.get(file.path) !== file.hash);
-};
 
 /** How long until a time, to the two largest units: "2 d 4 h", "3 h 12 min", "5 min". */
 const until = (at) => {
@@ -698,9 +630,8 @@ function render() {
   if (!snapshot) return;
   document.getElementById("published").textContent =
     "published: " + (snapshot.publishedVersion ?? "unknown (npm unreachable)");
-  const shared = renderSkills();
   renderAccounts();
-  renderMachines(shared);
+  renderMachines();
 }
 
 /** Each computer's last skill refinement report, by machine, and the Skill refinement tab's listeners. */

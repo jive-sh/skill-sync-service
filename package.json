@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "The service behind @jive-sh/skill-sync: the skills repository's latest commit, passkey login, and the file index in D1 with contents in R2 for daemons that sync through it.",
+  "description": "The service behind @jive-sh/skill-sync: the skills repository's latest commit, passkey login, and the dashboard. It holds no skill file.",
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
     "alchemy": "2.0.0-beta.88",

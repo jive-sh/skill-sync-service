@@ -2,15 +2,11 @@ import { DurableObject } from "cloudflare:workers";
 import {
   DAEMON_VERSION_HEADER,
   isDiscordBotToken,
-  skillOf,
   type AccountUsage,
-  type AddSkillResponse,
   type DashboardMessage,
   type DiscordBot,
   type DiscordBotTokenNotDelivered,
-  type FileHash,
   type HubToDaemon,
-  type ListSkillsResponse,
   type MachineAccountReading,
   type MachineRefinement,
   type MachineRenameRefused,
@@ -19,28 +15,13 @@ import {
   type SkillView,
   type SlackTokensNotDelivered,
   type Snapshot,
-  type SyncedSkill,
 } from "@jive-sh/skill-sync";
 import { Option, Predicate, Schema } from "effect";
 import { Function, Query, Table } from "effect-qb";
 import { Query as SqliteQuery } from "effect-qb/sqlite";
 import { decodeAttachment, DiscordBotSchema, encodeAttachment, type Attachment, type DaemonAttachment } from "./attachment";
 import { CommentDelivery } from "./comments/delivery";
-import {
-  accountReadings,
-  batch,
-  deviceTokens,
-  files,
-  firstRow,
-  folders,
-  machineRefinements,
-  machines,
-  rows,
-  sessionFirstReports,
-  skills,
-  sqlOf,
-  syncedSkills,
-} from "./database";
+import { accountReadings, batch, deviceTokens, firstRow, folders, machineRefinements, machines, rows, sessionFirstReports, skills, sqlOf } from "./database";
 import type { Env } from "./env";
 import { renameMachine } from "./machines";
 import { WorkflowHub } from "./mcp";
@@ -79,7 +60,7 @@ const FIRST_REPORTS_PER_STATEMENT = 24;
 /**
  * The tables a dashboard snapshot is built from, each with the query that reads it. Every write to one of
  * them names it (`invalidate` here, `POST /refresh` from the worker), and only those are read again: the
- * rest come from what the hub read last, so a status line changing does not re-read every file.
+ * rest come from what the hub read last, so a status line changing does not re-read every skill.
  */
 const SNAPSHOT_QUERIES = {
   device_tokens: Query.select({ machine_key: deviceTokens.machine_key, last_seen: Function.max(deviceTokens.last_seen) }).pipe(
@@ -95,23 +76,9 @@ const SNAPSHOT_QUERIES = {
     last_activity_at: folders.last_activity_at,
     last_activity: folders.last_activity,
   }).pipe(Query.from(folders), Query.orderBy(folders.machine_key), Query.orderBy(folders.path)),
-  skills: Query.select({ machine_key: skills.machine_key, folder: skills.folder, skill: skills.skill, files: skills.files }).pipe(
-    Query.from(skills),
-    Query.orderBy(skills.skill),
-  ),
-  files: Query.select({ path: files.path, hash: files.hash, updated_by_key: files.updated_by_key, edited_at: files.edited_at }).pipe(
-    Query.from(files),
-    Query.where(Query.isNotNull(files.hash)),
-    Query.orderBy(files.path),
-  ),
+  skills: Query.select({ machine_key: skills.machine_key, folder: skills.folder, skill: skills.skill }).pipe(Query.from(skills), Query.orderBy(skills.skill)),
   // A machine with no ID (`needs_id`) has a placeholder in `id` that nothing shows.
   machines: Query.select({ key: machines.key, id: machines.id, needs_id: machines.needs_id }).pipe(Query.from(machines)),
-  // Deleted skills stay in the table so daemons delete their copies, but are no longer on the list.
-  synced_skills: Query.select({ skill: syncedSkills.skill }).pipe(
-    Query.from(syncedSkills),
-    Query.where(Query.isNull(syncedSkills.deleted_at)),
-    Query.orderBy(syncedSkills.skill),
-  ),
   account_readings: Query.select({
     machine_key: accountReadings.machine_key,
     usage: accountReadings.usage,
@@ -125,16 +92,7 @@ const SNAPSHOT_QUERIES = {
 };
 
 export type SnapshotTable = keyof typeof SNAPSHOT_QUERIES;
-const SNAPSHOT_TABLES: ReadonlyArray<SnapshotTable> = [
-  "device_tokens",
-  "folders",
-  "skills",
-  "files",
-  "machines",
-  "synced_skills",
-  "account_readings",
-  "session_first_reports",
-];
+const SNAPSHOT_TABLES: ReadonlyArray<SnapshotTable> = ["device_tokens", "folders", "skills", "machines", "account_readings", "session_first_reports"];
 
 const DeviceTokenRowSchema = Schema.Struct({ machine_key: Schema.String, last_seen: Schema.NullOr(Schema.Number) });
 const FolderStateSchema = Schema.Literals(["idle", "attention"]);
@@ -151,20 +109,12 @@ const SkillRowSchema = Schema.Struct({
   machine_key: Schema.String,
   folder: Schema.String,
   skill: Schema.String,
-  files: Schema.String,
-});
-const FileRowSchema = Schema.Struct({
-  path: Schema.String,
-  hash: Schema.String,
-  updated_by_key: Schema.String,
-  edited_at: Schema.Number,
 });
 const MachineRowSchema = Schema.Struct({
   key: Schema.String,
   id: Schema.String,
   needs_id: Schema.Number,
 });
-const SyncedSkillRowSchema = Schema.Struct({ skill: Schema.String });
 const AccountReadingRowSchema = Schema.Struct({
   machine_key: Schema.String,
   usage: Schema.String,
@@ -182,9 +132,7 @@ const SNAPSHOT_ROW_DECODERS = {
   device_tokens: Schema.decodeUnknownOption(Schema.Array(DeviceTokenRowSchema)),
   folders: Schema.decodeUnknownOption(Schema.Array(FolderRowSchema)),
   skills: Schema.decodeUnknownOption(Schema.Array(SkillRowSchema)),
-  files: Schema.decodeUnknownOption(Schema.Array(FileRowSchema)),
   machines: Schema.decodeUnknownOption(Schema.Array(MachineRowSchema)),
-  synced_skills: Schema.decodeUnknownOption(Schema.Array(SyncedSkillRowSchema)),
   account_readings: Schema.decodeUnknownOption(Schema.Array(AccountReadingRowSchema)),
   session_first_reports: Schema.decodeUnknownOption(Schema.Array(SessionFirstReportRowSchema)),
 };
@@ -198,12 +146,8 @@ const readSnapshotTable = async (env: Env, table: SnapshotTable): Promise<Readon
       return await rows(env.DB, SNAPSHOT_QUERIES.folders);
     case "skills":
       return await rows(env.DB, SNAPSHOT_QUERIES.skills);
-    case "files":
-      return await rows(env.DB, SNAPSHOT_QUERIES.files);
     case "machines":
       return await rows(env.DB, SNAPSHOT_QUERIES.machines);
-    case "synced_skills":
-      return await rows(env.DB, SNAPSHOT_QUERIES.synced_skills);
     case "account_readings":
       return await rows(env.DB, SNAPSHOT_QUERIES.account_readings);
     case "session_first_reports":
@@ -215,9 +159,7 @@ const SNAPSHOT_SQL: Record<SnapshotTable, string> = {
   device_tokens: sqlOf(SNAPSHOT_QUERIES.device_tokens),
   folders: sqlOf(SNAPSHOT_QUERIES.folders),
   skills: sqlOf(SNAPSHOT_QUERIES.skills),
-  files: sqlOf(SNAPSHOT_QUERIES.files),
   machines: sqlOf(SNAPSHOT_QUERIES.machines),
-  synced_skills: sqlOf(SNAPSHOT_QUERIES.synced_skills),
   account_readings: sqlOf(SNAPSHOT_QUERIES.account_readings),
   session_first_reports: sqlOf(SNAPSHOT_QUERIES.session_first_reports),
 };
@@ -225,20 +167,8 @@ const SNAPSHOT_SQL: Record<SnapshotTable, string> = {
 /** Keyed by the query too, so a deploy that changes what a table's query returns never reads rows stored in the old shape. */
 const storageKey = (table: SnapshotTable): string => `snapshot:${table}:${SNAPSHOT_SQL[table]}`;
 
-const ClearDeletedAtSchema = Schema.Struct({ deleted_at: Schema.OptionFromNullOr(Schema.Number) });
-const encodeClearDeletedAt = Schema.encodeSync(ClearDeletedAtSchema);
-
 const NullableDetailSchema = Schema.Struct({ detail: Schema.OptionFromNullOr(Schema.String) });
 const encodeDetail = Schema.encodeSync(NullableDetailSchema);
-
-const ListSkillEntrySchema = Schema.Struct({
-  name: Schema.String,
-  files: Schema.Number,
-  words: Schema.OptionFromNullOr(Schema.Number),
-  editedAt: Schema.OptionFromNullOr(Schema.Number),
-  editedBy: Schema.OptionFromNullOr(Schema.String),
-});
-const encodeListSkillEntry = Schema.encodeSync(ListSkillEntrySchema);
 
 const SnapshotMetaSchema = Schema.Struct({
   publishedVersion: Schema.OptionFromNullOr(Schema.String),
@@ -277,8 +207,6 @@ const tableRowsOf = (tableMap: ReadonlyMap<SnapshotTable, ReadonlyArray<unknown>
   Option.getOrElse(Option.fromUndefinedOr(tableMap.get(table)), () => []);
 
 const RefreshBodySchema = Schema.Struct({ tables: Schema.Array(Schema.String) });
-const AddSkillBodySchema = Schema.Struct({ skill: Schema.String });
-const FileHashEntrySchema = Schema.Union([Schema.String, Schema.Struct({ path: Schema.String, hash: Schema.String })]);
 const FolderStatusMessageSchema = Schema.Struct({
   type: Schema.Literal("status"),
   folder: Schema.String,
@@ -291,11 +219,6 @@ const SetFolderMessageSchema = Schema.Struct({
   machineKey: Schema.String,
   path: Schema.String,
   enabled: Schema.Boolean,
-});
-const SetSkillMessageSchema = Schema.Struct({
-  type: Schema.Literal("setSkill"),
-  skill: Schema.String,
-  synced: Schema.Boolean,
 });
 const SetLimitMessageSchema = Schema.Struct({
   type: Schema.Literal("setLimit"),
@@ -345,8 +268,6 @@ export class Hub extends DurableObject<Env> {
    */
   private readonly cached = new Map<SnapshotTable, ReadonlyArray<unknown>>();
   private readonly generations = new Map<SnapshotTable, number>();
-  /** Words in each SKILL.md content `list` has counted, by its hash: content never changes under a hash, so a count never goes stale. */
-  private readonly wordCounts = new Map<string, number>();
 
   private readonly workflows: WorkflowHub;
   private readonly comments: CommentDelivery;
@@ -389,64 +310,8 @@ export class Hub extends DurableObject<Env> {
       await this.broadcast(Option.none());
       return new Response("", { status: 204 });
     }
-    if (path === "/add-skill") {
-      const body = Schema.decodeUnknownSync(AddSkillBodySchema)(await request.json());
-      const response: AddSkillResponse = { added: await this.setSkill(body.skill, true) };
-      return Response.json(response);
-    }
-    if (path === "/list-skills") return Response.json(await this.listSkills());
     if (path === "/connect") return await this.accept(request);
     return new Response("not found", { status: 404 });
-  }
-
-  /** The synced list with each skill's live file count, SKILL.md word count and latest edit, for `skill-sync list`, from the snapshot's tables. */
-  private async listSkills(): Promise<ListSkillsResponse> {
-    const tableMap = await this.tableRows(["synced_skills", "files", "machines"]);
-    const list = Option.getOrElse(SNAPSHOT_ROW_DECODERS.synced_skills(tableRowsOf(tableMap, "synced_skills")), () => []);
-    const fileRows = Option.getOrElse(SNAPSHOT_ROW_DECODERS.files(tableRowsOf(tableMap, "files")), () => []);
-    const machineRows = Option.getOrElse(SNAPSHOT_ROW_DECODERS.machines(tableRowsOf(tableMap, "machines")), () => []);
-    const ids = machineIds(machineRows);
-    const bySkill = new Map<string, Array<{ readonly path: string; readonly hash: string; readonly edited_at: number; readonly updated_by_key: string }>>();
-    for (const row of fileRows) {
-      const name = skillOf(row.path);
-      bySkill.set(name, [...Option.getOrElse(Option.fromUndefinedOr(bySkill.get(name)), () => []), row]);
-    }
-    return {
-      skills: await Promise.all(
-        list.map(async ({ skill }) => {
-          const skillFiles = Option.getOrElse(Option.fromUndefinedOr(bySkill.get(skill)), () => []);
-          const maybeLatest = skillFiles.reduce<Option.Option<(typeof skillFiles)[number]>>(
-            (maybeAcc, row) =>
-              Option.match(maybeAcc, {
-                onNone: () => Option.some(row),
-                onSome: (acc) => (row.edited_at > acc.edited_at ? Option.some(row) : maybeAcc),
-              }),
-            Option.none(),
-          );
-          const maybeSkillFile = Option.fromUndefinedOr(skillFiles.find((row) => row.path === `${skill}/SKILL.md`));
-          const maybeWords = Option.isSome(maybeSkillFile) ? await this.wordsIn(maybeSkillFile.value.hash) : Option.none();
-          const maybeEditedBy = Option.flatMap(maybeLatest, (latest) => Option.flatten(Option.fromUndefinedOr(ids.get(latest.updated_by_key))));
-          return encodeListSkillEntry({
-            name: skill,
-            files: skillFiles.length,
-            words: maybeWords,
-            editedAt: Option.map(maybeLatest, (latest) => latest.edited_at),
-            editedBy: maybeEditedBy,
-          });
-        }),
-      ),
-    };
-  }
-
-  /** Whitespace-separated words in the content held under `hash`, read from R2 the first time and remembered after; none if R2 has no such content. */
-  private async wordsIn(hash: string): Promise<Option.Option<number>> {
-    const maybeKnown = Option.fromUndefinedOr(this.wordCounts.get(hash));
-    if (Option.isSome(maybeKnown)) return maybeKnown;
-    const maybeObject = Option.fromNullOr(await this.env.CONTENT.get(hash));
-    if (Option.isNone(maybeObject)) return Option.none();
-    const words = (await maybeObject.value.text()).split(/\s+/).filter((word) => word !== "").length;
-    this.wordCounts.set(hash, words);
-    return Option.some(words);
   }
 
   private async accept(request: Request): Promise<Response> {
@@ -495,6 +360,7 @@ export class Hub extends DurableObject<Env> {
     } else {
       // A page being opened reads everything, so nothing a write forgot to name can stay stale past a reload.
       await this.invalidate(SNAPSHOT_TABLES);
+      await this.forgetRetiredSnapshots();
       send(server, await this.snapshot(Option.none()));
       for (const refinement of await this.refinements()) send(server, refinement);
     }
@@ -502,31 +368,14 @@ export class Hub extends DurableObject<Env> {
   }
 
   /**
-   * Adds a skill to the synced list or takes it off: one list for every machine and folder. Adding one
-   * already on the list changes nothing, so it can be repeated; returns false then, and true otherwise.
-   *
-   * The dashboard's checkbox and `skill-sync add` both land here, so the two cannot differ in what adding
-   * a skill does. A skill whose files were all deleted is still in the table, marked deleted; adding it
-   * again brings it back.
+   * Deletes every snapshot table's rows still stored under a table or query this version does not have. A deploy that
+   * changes a query leaves its old key behind, as the retired file index did: the rows of `files`, `synced_skills` and
+   * each folder's per-file hashes. Run as a dashboard opens, just after every current key was dropped, so what is left is stale.
    */
-  private async setSkill(skill: string, synced: boolean): Promise<boolean> {
-    const maybeBefore = await firstRow(
-      this.env.DB,
-      Query.select({ deleted_at: syncedSkills.deleted_at }).pipe(Query.from(syncedSkills), Query.where(Query.eq(syncedSkills.skill, skill))),
-    );
-    if (synced && Option.exists(maybeBefore, (before) => Option.isNone(Option.fromNullOr(before.deleted_at)))) return false;
-    if (synced) {
-      await rows(this.env.DB, Query.upsert(syncedSkills, { skill, added_at: Date.now() }, ["skill"], encodeClearDeletedAt({ deleted_at: Option.none() })));
-    } else {
-      await rows(this.env.DB, Query.delete(syncedSkills).pipe(Query.where(Query.eq(syncedSkills.skill, skill))));
-    }
-    await this.invalidate(["synced_skills"]);
-    // The list is the same for every machine, so every connected daemon gets it.
-    for (const machineKey of this.connectedMachines()) {
-      this.toDaemons(Option.some(machineKey), { type: "prefs", folders: await prefsFor(this.env, machineKey) });
-    }
-    await this.broadcast(Option.none());
-    return true;
+  private async forgetRetiredSnapshots(): Promise<void> {
+    const current = new Set(SNAPSHOT_TABLES.map(storageKey));
+    const retired = [...(await this.ctx.storage.list({ prefix: "snapshot:" })).keys()].filter((key) => !current.has(key));
+    if (retired.length > 0) await this.ctx.storage.delete(retired);
   }
 
   override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
@@ -636,12 +485,6 @@ export class Hub extends DurableObject<Env> {
       await this.invalidate(["folders"]);
       this.toDaemons(Option.some(change.machineKey), { type: "prefs", folders: await prefsFor(this.env, change.machineKey) });
       await this.broadcast(Option.none());
-      return;
-    }
-
-    const maybeSetSkill = Schema.decodeUnknownOption(SetSkillMessageSchema)(message);
-    if (Option.isSome(maybeSetSkill)) {
-      await this.setSkill(maybeSetSkill.value.skill, maybeSetSkill.value.synced);
       return;
     }
 
@@ -802,17 +645,6 @@ export class Hub extends DurableObject<Env> {
     );
   }
 
-  private connectedMachines(): Set<string> {
-    const connected = new Set<string>();
-    for (const ws of this.ctx.getWebSockets("daemon")) {
-      const maybeAttachment = decodeAttachment(ws.deserializeAttachment());
-      if (Option.isSome(maybeAttachment) && maybeAttachment.value.kind === "daemon") {
-        connected.add(maybeAttachment.value.machineKey);
-      }
-    }
-    return connected;
-  }
-
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     try {
       ws.close(code, reason);
@@ -959,9 +791,7 @@ export class Hub extends DurableObject<Env> {
     const tokens = Option.getOrElse(SNAPSHOT_ROW_DECODERS.device_tokens(tableRowsOf(tableMap, "device_tokens")), () => []);
     const folderRows = Option.getOrElse(SNAPSHOT_ROW_DECODERS.folders(tableRowsOf(tableMap, "folders")), () => []);
     const skillRows = Option.getOrElse(SNAPSHOT_ROW_DECODERS.skills(tableRowsOf(tableMap, "skills")), () => []);
-    const fileRows = Option.getOrElse(SNAPSHOT_ROW_DECODERS.files(tableRowsOf(tableMap, "files")), () => []);
     const machineRows = Option.getOrElse(SNAPSHOT_ROW_DECODERS.machines(tableRowsOf(tableMap, "machines")), () => []);
-    const list = Option.getOrElse(SNAPSHOT_ROW_DECODERS.synced_skills(tableRowsOf(tableMap, "synced_skills")), () => []);
     const readings = Option.getOrElse(SNAPSHOT_ROW_DECODERS.account_readings(tableRowsOf(tableMap, "account_readings")), () => []);
     const firstReportRows = Option.getOrElse(SNAPSHOT_ROW_DECODERS.session_first_reports(tableRowsOf(tableMap, "session_first_reports")), () => []);
 
@@ -970,8 +800,6 @@ export class Hub extends DurableObject<Env> {
       accountsFrom([JSON.parse(row.usage)]).map((usage) => ({ machineKey: row.machine_key, reportedAt: row.reported_at, usage })),
     );
     const firstReports = new Map(firstReportRows.map((row) => [sessionKey({ tool: row.tool, id: row.session_id }), row.machine_key] as const));
-    const syncedList = list.map((row) => row.skill);
-    const onList = new Set(syncedList);
     const ids = machineIds(machineRows);
 
     const lastSeen = new Map(tokens.map((row) => [row.machine_key, Option.fromNullOr(row.last_seen)] as const));
@@ -1009,30 +837,19 @@ export class Hub extends DurableObject<Env> {
             enabled: row.enabled === 1,
             state: row.state,
             ...encodeFolderViewNullable({ detail: row.detail, lastActivityAt: row.last_activity_at, lastActivity: row.last_activity }),
-            skills: folderSkills(
-              skillRows.filter((skill) => skill.machine_key === key && skill.folder === row.path),
-              syncedList,
-              onList,
-            ),
+            skills: skillRows.filter((skill) => skill.machine_key === key && skill.folder === row.path).map(folderSkill),
           })),
       };
     });
 
-    const synced = new Map<string, SyncedSkill["files"][number][]>();
-    for (const row of fileRows) {
-      const name = skillOf(row.path);
-      synced.set(name, [
-        ...Option.getOrElse(Option.fromUndefinedOr(synced.get(name)), () => []),
-        { path: row.path, hash: row.hash, updatedByKey: row.updated_by_key, editedAt: row.edited_at },
-      ]);
-    }
     const machineIdsEntries: Record<string, Option.Option<string>> = Object.fromEntries(ids);
     return {
       type: "snapshot",
       version: this.env.CF_VERSION_METADATA.id,
       ...encodeSnapshotMeta({ publishedVersion: await this.publishedVersion() }),
       ...encodeMachineIdsField({ machineIds: machineIdsEntries }),
-      skills: syncedList.map((name) => ({ name, files: Option.getOrElse(Option.fromUndefinedOr(synced.get(name)), () => []) })),
+      // The service keeps no synced list (`Snapshot.skills` in @jive-sh/skill-sync predates the skills repository).
+      skills: [],
       machines: machineViews,
       accounts: groupAccounts(accountReadingList, firstReports),
     };
@@ -1132,20 +949,11 @@ function send(ws: WebSocket, message: unknown): void {
   }
 }
 
-/** A folder's skills on disk, plus each listed skill it does not have yet, which its daemon will pull. */
-function folderSkills(skillRows: ReadonlyArray<SkillRow>, list: ReadonlyArray<string>, onList: ReadonlySet<string>): SkillView[] {
-  const local = new Set(skillRows.map((row) => row.skill));
-  return [
-    ...skillRows.map((row) => ({ name: row.skill, synced: onList.has(row.skill), local: true, files: parseFiles(row.files) })),
-    ...list.filter((skill) => !local.has(skill)).map((skill) => ({ name: skill, synced: true, local: false, files: [] })),
-  ].sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/** Daemons before 0.2.1 reported bare paths; a row from one shows without a hash until it re-registers. */
-function parseFiles(rawJson: string): FileHash[] {
-  const parsed = Option.getOrElse(Schema.decodeUnknownOption(Schema.Array(FileHashEntrySchema))(JSON.parse(rawJson)), () => []);
-  return parsed.map((file) => (typeof file === "string" ? { path: file, hash: "" } : file));
-}
+/**
+ * A skill a folder has on disk, by name. `SkillView` in @jive-sh/skill-sync predates the skills repository: the service
+ * knows neither which skills sync nor their files, so `synced` is false and `files` empty, and the dashboard shows neither.
+ */
+const folderSkill = (row: SkillRow): SkillView => ({ name: row.skill, synced: false, local: true, files: [] });
 
 /** `list` in runs of `size`, the last one shorter. */
 const chunks = <A>(list: ReadonlyArray<A>, size: number): Array<[A, ...A[]]> => {

@@ -27,19 +27,6 @@ const SnapshotSchema = Schema.fromJsonString(
 );
 type Snapshot = typeof SnapshotSchema.Type;
 
-const SkillListSchema = Schema.fromJsonString(
-  Schema.Struct({
-    skills: Schema.Array(
-      Schema.Struct({
-        name: Schema.String,
-        files: Schema.Number,
-        editedAt: Schema.OptionFromNullOr(Schema.Number),
-        editedBy: Schema.OptionFromNullOr(Schema.String),
-      }),
-    ),
-  }),
-);
-
 rmSync(state, { recursive: true, force: true });
 mkdirSync(home, { recursive: true });
 await Bun.spawn(["bunx", "wrangler", "d1", "migrations", "apply", "jive-skill-sync-db", "--local", "--persist-to", state], {
@@ -171,7 +158,7 @@ await start();
 test("an open dashboard's first snapshot reads every table, and a usage report then reads only what it changed", async () => {
   const page = await dashboard();
   await settled();
-  expect(tablesReadSince(0).flat()).toContain("files");
+  expect(tablesReadSince(0).flat()).toContain("skills");
 
   const machine = await daemon();
   await settled();
@@ -203,37 +190,8 @@ test("an open dashboard's first snapshot reads every table, and a usage report t
   await settled();
 }, 30_000);
 
-test("skill-sync list is answered from the hub's cache, and a file write is seen at once", async () => {
-  const list = async () => Schema.decodeUnknownSync(SkillListSchema)(await (await fetch(`${endpoint}/skills`, { headers })).text());
-  const added = await fetch(`${endpoint}/skills/cached-list`, { method: "PUT", headers });
-  expect(added.status).toBe(200);
-  expect((await list()).skills).toEqual([{ name: "cached-list", files: 0, editedAt: Option.none(), editedBy: Option.none() }]);
-
-  const from = log.length;
-  await list();
-  expect(tablesReadSince(from)).toEqual([]);
-
-  const text = "# cached";
-  const hash = new Bun.CryptoHasher("sha256").update(text).digest("hex");
-  const put = await fetch(`${endpoint}/files`, {
-    method: "PUT",
-    headers,
-    body: JSON.stringify({ path: "cached-list/SKILL.md", hash, content: btoa(String.fromCharCode(...new TextEncoder().encode(text))), editedAt: 1_000 }),
-  });
-  expect(put.status).toBe(200);
-  const after = Option.getOrThrow(Option.fromUndefinedOr((await list()).skills[0]));
-  expect(after).toEqual({
-    name: "cached-list",
-    files: 1,
-    editedAt: Option.some(1_000),
-    editedBy: Option.some("dev-" + new Bun.CryptoHasher("sha256").update(headers["x-skill-sync-machine-key"]).digest("hex").slice(0, 12)),
-  });
-}, 30_000);
-
 test("a hub that lost its memory takes the tables no write changed from its storage, not from D1", async () => {
-  // `skill-sync list` and a usage report each read their tables through the cache, with no dashboard open.
-  const list = async () => Schema.decodeUnknownSync(SkillListSchema)(await (await fetch(`${endpoint}/skills`, { headers })).text());
-  const before = await list();
+  // A usage report reads its table through the cache, with no dashboard open.
   const machine = await daemon();
   machine.send(usage(["s1", "s2", "s3"], 5));
   await settled();
@@ -242,24 +200,10 @@ test("a hub that lost its memory takes the tables no write changed from its stor
   await stop();
   await start();
   const from = log.length;
-  expect(await list()).toEqual(before);
   const again = await daemon();
   again.send(usage(["s1", "s2", "s3"], 6));
   await settled();
   expect(tablesReadSince(from)).toEqual([]);
   expect(newSessionsSince(from)).toEqual([0]);
-
-  // A write still drops what was stored: the list read after it comes from D1 and shows the write.
-  const text = "# after restart";
-  const hash = new Bun.CryptoHasher("sha256").update(text).digest("hex");
-  await fetch(`${endpoint}/files`, {
-    method: "PUT",
-    headers,
-    body: JSON.stringify({ path: "cached-list/notes.md", hash, content: btoa(String.fromCharCode(...new TextEncoder().encode(text))), editedAt: 2_000 }),
-  });
-  const afterWrite = log.length;
-  const maybeCached = Option.fromUndefinedOr((await list()).skills.find((skill) => skill.name === "cached-list"));
-  expect(Option.map(maybeCached, (skill) => skill.files)).toEqual(Option.some(2));
-  expect(tablesReadSince(afterWrite).flat()).toContain("files");
   again.close();
 }, 120_000);

@@ -1,17 +1,8 @@
-import {
-  invalidPathReason,
-  isSkillName,
-  MACHINE_MISMATCH_STATUS,
-  skillOf,
-  type FoldersRequest,
-  type FoldersResponse,
-  type ListFilesResponse,
-} from "@jive-sh/skill-sync";
+import { MACHINE_MISMATCH_STATUS, type FoldersResponse } from "@jive-sh/skill-sync";
 import { Option, Predicate, Schema } from "effect";
-import { Function, Query, Table } from "effect-qb";
-import { Query as SqliteQuery } from "effect-qb/sqlite";
+import { Query } from "effect-qb";
 import { isClaimed, loginOptions, loginVerify, registerOptions, registerVerify } from "./auth";
-import { batch, files, firstRow, folders, machines, rows, skills, syncedSkills } from "./database";
+import { batch, folders, rows, skills } from "./database";
 import { devTokenOf, skillsRepositoryVarsOf, type Env } from "./env";
 import { refinementFigures, type SnapshotTable } from "./hub";
 import { authorizeMachine, createSessionChallenge, revokeDeviceToken, startMachineSession } from "./machines";
@@ -19,15 +10,14 @@ import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from ".
 import { prefsFor } from "./prefs";
 import { devSessionCookie, endSession, hasSession } from "./session";
 import { approveSignInRequest, claimSignInRequest, createSignInRequest, openSignInRequest } from "./sign-in-requests";
-import { getSkillsRepository, getState, reportHead } from "./skills-repository";
-import { json, sha256Bytes } from "./util";
+import { getSkillsRepository, getState, isRetiredFileRoute, reportHead, retiredFileRoute } from "./skills-repository";
+import { json } from "./util";
 
 export { Hub } from "./hub";
 
 /**
- * The service behind skill-sync. While the deployment names a skills repository (`skills-repository.ts`), daemons sync
- * skill files through it with git, and this service only tracks its latest commit. Daemons that predate that, or a
- * deployment that names none, sync through the file index in D1 and file contents in R2 addressed by hash.
+ * The service behind skill-sync. Daemons sync skill files through the GitHub repository the deployment names
+ * (`skills-repository.ts`), with git; this service holds no skill file and only tracks the repository's latest commit.
  *
  * MCP clients authenticate to the hub with separate scoped credentials. A browser proves a passkey, which opens a session for itself and
  * approves a machine's sign-in request; the machine's daemon claims its device token (`sign-in-requests.ts`), starts
@@ -35,19 +25,6 @@ export { Hub } from "./hub";
  * every other request. The daemon cannot do a passkey ceremony — it may have no browser, and nobody is
  * watching it — which is the whole reason the exchange exists. Live connections (daemons and dashboards) go to the `Hub` Durable Object.
  */
-
-const FileHashFieldSchema = Schema.Struct({ hash: Schema.OptionFromNullOr(Schema.String) });
-const encodeFileHash = Schema.encodeSync(FileHashFieldSchema);
-
-const ConflictResponseSchema = Schema.Struct({
-  error: Schema.String,
-  currentHash: Schema.OptionFromNullOr(Schema.String),
-  currentEditedAt: Schema.Finite,
-});
-const encodeConflict = Schema.encodeSync(ConflictResponseSchema);
-
-const ClearDeletedAtSchema = Schema.Struct({ deleted_at: Schema.OptionFromNullOr(Schema.Number) });
-const encodeClearDeletedAt = Schema.encodeSync(ClearDeletedAtSchema);
 
 const FileHashSchema = Schema.Struct({ path: Schema.String, hash: Schema.String });
 const FolderSkillSchema = Schema.Struct({
@@ -57,14 +34,6 @@ const FolderSkillSchema = Schema.Struct({
 const FolderEntrySchema = Schema.Struct({
   path: Schema.String,
   skills: Schema.Array(FolderSkillSchema),
-});
-
-const PutFileBodySchema = Schema.Struct({
-  path: Schema.OptionFromOptionalKey(Schema.Unknown),
-  hash: Schema.OptionFromOptionalKey(Schema.Unknown),
-  content: Schema.OptionFromOptionalKey(Schema.Unknown),
-  editedAt: Schema.OptionFromOptionalKey(Schema.Unknown),
-  ifHash: Schema.OptionFromOptionalKey(Schema.Unknown),
 });
 
 export default {
@@ -78,6 +47,8 @@ export default {
       if (method === "POST" && /^\/comments\/[\w-]+$/.test(path)) {
         return hub(env).fetch(request);
       }
+      // Answered to anyone, before any sign-in is checked: the answer reads and writes nothing, and says only where files sync now.
+      if (isRetiredFileRoute(path)) return retiredFileRoute(getSkillsRepository(skillsRepositoryVarsOf(env)));
       // Passkey routes authenticate themselves and must come before the bearer check.
       if (method === "GET" && path === "/register") return registerPage(await isClaimed(env));
       if (method === "POST" && path === "/register/options") return await registerOptions(request, env);
@@ -158,7 +129,7 @@ export default {
       if (method === "POST" && path === "/folders") return await registerFolders(request, env, machineKey);
       if (path === "/skills-repository" || path === "/skills-repository/head") {
         const maybeRepository = getSkillsRepository(skillsRepositoryVarsOf(env));
-        if (Option.isNone(maybeRepository)) return json({ error: "this deployment names no skills repository: files sync through this service" }, 404);
+        if (Option.isNone(maybeRepository)) return json({ error: "this deployment names no skills repository, so no skill files sync" }, 404);
         if (method === "GET" && path === "/skills-repository") return await getState(env.DB, maybeRepository.value);
         if (method === "PUT" && path === "/skills-repository/head") {
           return await reportHead({
@@ -171,11 +142,6 @@ export default {
           });
         }
       }
-      if (method === "GET" && path === "/files") return await listFiles(url, env);
-      if (method === "GET" && path === "/skills") return await listSkills(env);
-      if (method === "PUT" && path.startsWith("/skills/")) return await addSkill(path, env);
-      if (method === "GET" && path.startsWith("/content/")) return await getContent(path, env);
-      if (method === "PUT" && path === "/files") return await putFile(request, env, machineKey);
       return json({ error: "not found" }, 404);
     } catch (cause) {
       return json({ error: cause instanceof Error ? cause.message : String(cause) }, 500);
@@ -224,32 +190,24 @@ async function toHub(
  *
  * A folder seen for the first time starts off: nothing syncs into a folder until you tick it, so a folder
  * detected by mistake is never written to. One that exists keeps its checkbox. The skills reported
- * replace what was recorded for this machine, and are only shown on the dashboard: what syncs is the
- * synced list, the same for every folder.
+ * replace what was recorded for this machine, by name, and are only shown on the dashboard: what syncs is
+ * the skills repository's to say. The files each skill holds, which daemons still send, are not kept.
  *
  * The daemon is the source of truth for what a machine has. A folder or skill it no longer reports is
  * deleted, so nothing is kept for things that no longer exist, and a folder that comes back is treated as new.
  *
  * Daemons report every few minutes and almost always report what they did last time, so only the
- * difference is written: rows no longer reported are deleted, new ones inserted, and a skill whose file
- * list changed updated. A report that changes nothing writes no rows and refreshes no dashboard.
+ * difference is written: rows no longer reported are deleted and new ones inserted. A report that changes
+ * nothing writes no rows and refreshes no dashboard.
  */
 async function registerFolders(request: Request, env: Env, machineKey: string): Promise<Response> {
   const rawBody: unknown = await request.json();
   const rawFolders: unknown = Predicate.isObject(rawBody) ? rawBody["folders"] : [];
-  const reportedFolders: Array<FoldersRequest["folders"][number]> = Array.isArray(rawFolders)
+  const reportedFolders: Array<typeof FolderEntrySchema.Type> = Array.isArray(rawFolders)
     ? rawFolders.flatMap((entry) =>
         Option.match(Schema.decodeUnknownOption(FolderEntrySchema)(entry), {
           onNone: () => [],
-          onSome: (decoded) => [
-            {
-              path: decoded.path,
-              skills: decoded.skills.map((skill) => ({
-                name: skill.name,
-                files: skill.files.map((file) => (typeof file === "string" ? { path: file, hash: "" } : file)),
-              })),
-            },
-          ],
+          onSome: (decoded) => [decoded],
         }),
       )
     : [];
@@ -286,16 +244,7 @@ async function registerFolders(request: Request, env: Env, machineKey: string): 
         Query.returning({ path: folders.path }),
       ),
       ...folder.skills.map((skill) =>
-        Query.insert(skills, {
-          machine_key: machineKey,
-          folder: folder.path,
-          skill: skill.name,
-          files: JSON.stringify(skill.files),
-        }).pipe(
-          SqliteQuery.onConflict(["machine_key", "folder", "skill"], {
-            update: { files: Query.excluded(skills.files) },
-            where: Query.isDistinctFrom(skills.files, Query.excluded(skills.files)),
-          }),
+        Query.upsert(skills, { machine_key: machineKey, folder: folder.path, skill: skill.name }, ["machine_key", "folder", "skill"]).pipe(
           Query.returning({ skill: skills.skill }),
         ),
       ),
@@ -306,273 +255,6 @@ async function registerFolders(request: Request, env: Env, machineKey: string): 
   const response: FoldersResponse = { folders: await prefsFor(env, machineKey) };
   return json(response);
 }
-
-/** Everything after the caller's cursor, oldest first, so a partial apply can resume where it stopped. */
-async function listFiles(url: URL, env: Env): Promise<Response> {
-  const since = Number(Option.getOrElse(Option.fromNullOr(url.searchParams.get("since")), () => "0"));
-  const changes = await rows(
-    env.DB,
-    Query.select({
-      path: files.path,
-      hash: files.hash,
-      seq: files.seq,
-      edited_at: files.edited_at,
-      updated_by_id: machines.id,
-      needs_id: machines.needs_id,
-    }).pipe(
-      Query.from(files),
-      Query.innerJoin(machines, Query.eq(machines.key, files.updated_by_key)),
-      Query.where(Query.gt(files.seq, Number.isFinite(since) ? since : 0)),
-      Query.orderBy(files.seq, "asc"),
-      Query.limit(500),
-    ),
-  );
-
-  const maybeLast = Option.fromUndefinedOr(changes[changes.length - 1]);
-  const body: ListFilesResponse = {
-    cursor: Option.match(maybeLast, { onNone: () => since, onSome: (last) => last.seq }),
-    files: changes.map((row) => ({
-      path: row.path,
-      ...encodeFileHash({ hash: Option.fromNullOr(row.hash) }),
-      editedAt: row.edited_at,
-      updatedBy: row.needs_id === 0 ? row.updated_by_id : "a machine with no ID",
-    })),
-  };
-  return json(body);
-}
-
-/**
- * `PUT /skills/<name>`: puts a skill on the synced list, as ticking it on the dashboard does. For an agent
- * that has just written a skill, through `skill-sync add`. The daemon checks the skill's files before
- * asking; this only checks the name, since the files are not here yet.
- */
-async function addSkill(path: string, env: Env): Promise<Response> {
-  const skill = decodeURIComponent(path.slice("/skills/".length));
-  if (!isSkillName(skill)) {
-    return json({ error: `"${skill}" is not a skill name: lowercase letters and digits in hyphen-joined words, at most 64 characters` }, 400);
-  }
-  return await hub(env).fetch("https://hub/add-skill", { method: "POST", body: JSON.stringify({ skill }) });
-}
-
-/** The synced list with each skill's live file count and latest edit, for `skill-sync list`: the hub holds every table it needs. */
-async function listSkills(env: Env): Promise<Response> {
-  return await hub(env).fetch("https://hub/list-skills");
-}
-
-async function getContent(path: string, env: Env): Promise<Response> {
-  const maybeObject = Option.fromNullOr(await env.CONTENT.get(path.slice("/content/".length)));
-  if (Option.isNone(maybeObject)) return json({ error: "no such content" }, 404);
-  return new Response(maybeObject.value.body, { headers: { "content-type": "application/octet-stream" } });
-}
-
-/**
- * Legacy writes use edit times. Conditional writes compare the current hash instead. A refused write
- * returns 409 with the version currently held.
- */
-async function putFile(request: Request, env: Env, machineKey: string): Promise<Response> {
-  // The dashboard still uses the 0.7 client package, whose wire type predates the optional condition.
-  const rawBody: unknown = await request.json();
-  const body = Option.getOrElse(Schema.decodeUnknownOption(PutFileBodySchema)(rawBody), () => ({
-    path: Option.none(),
-    hash: Option.none(),
-    content: Option.none(),
-    editedAt: Option.none(),
-    ifHash: Option.none(),
-  }));
-  if (Option.isNone(body.path) || typeof body.path.value !== "string") {
-    return json({ error: "path is required" }, 400);
-  }
-  const path = body.path.value;
-  if (Option.isNone(body.editedAt) || typeof body.editedAt.value !== "number" || !Number.isFinite(body.editedAt.value)) {
-    return json({ error: "editedAt is required; upgrade skill-sync with `skill-sync upgrade`" }, 400);
-  }
-  const editedAt = body.editedAt.value;
-
-  let maybeIfHashCheck: Option.Option<Option.Option<string>> = Option.none();
-  if (Option.isSome(body.ifHash)) {
-    const maybeRawIfHash = Option.fromNullOr(body.ifHash.value);
-    if (Option.isSome(maybeRawIfHash)) {
-      if (typeof maybeRawIfHash.value !== "string" || !/^[a-f0-9]{64}$/.test(maybeRawIfHash.value)) {
-        return json({ error: "ifHash must be a SHA-256 hash or null" }, 400);
-      }
-      maybeIfHashCheck = Option.some(Option.some(maybeRawIfHash.value));
-    } else {
-      maybeIfHashCheck = Option.some(Option.none());
-    }
-  }
-
-  const maybeBadPath = Option.fromUndefinedOr(invalidPathReason(path));
-  if (Option.isSome(maybeBadPath)) return json({ error: `rejected path: ${maybeBadPath.value}` }, 400);
-
-  const maybeHash = Option.filter(body.hash, (value): value is string => typeof value === "string");
-  const maybeContent = Option.filter(body.content, (value): value is string => typeof value === "string");
-  if (Option.isSome(maybeHash) && Option.isNone(maybeContent)) return json({ error: "content is required unless deleting" }, 400);
-
-  if (Option.isSome(maybeHash) && Option.isSome(maybeContent)) {
-    const bytes = Uint8Array.from(atob(maybeContent.value), (character) => character.charCodeAt(0));
-    // Content is addressed by hash, so storing it under a hash it does not have would hand every other
-    // machine the wrong bytes under a name they trust. Only the server can check this.
-    if ((await sha256Bytes(bytes)) !== maybeHash.value) {
-      return json({ error: "content does not match the hash it was sent under" }, 400);
-    }
-    await env.CONTENT.put(maybeHash.value, bytes);
-  }
-
-  if (Option.isSome(maybeIfHashCheck)) {
-    return await putFileIfHash(env, machineKey, {
-      path,
-      maybeHash,
-      maybeIfHash: maybeIfHashCheck.value,
-      editedAt: Math.floor(editedAt),
-    });
-  }
-
-  // The latest edit wins: the write lands only if it was edited later than the version held, decided in
-  // one statement so two machines writing at once cannot both win. The counter lives in the table rather
-  // than a separate row for the same reason.
-  const written = await rows(
-    env.DB,
-    Query.insert(files, {
-      path,
-      ...encodeFileHash({ hash: maybeHash }),
-      seq: nextSeq(),
-      updated_at: Date.now(),
-      updated_by_key: machineKey,
-      edited_at: Math.floor(editedAt),
-    }).pipe(
-      SqliteQuery.onConflict(["path"], {
-        update: {
-          hash: Query.excluded(files.hash),
-          seq: nextSeq(),
-          updated_at: Query.excluded(files.updated_at),
-          updated_by_key: Query.excluded(files.updated_by_key),
-          edited_at: Query.excluded(files.edited_at),
-        },
-        where: Query.and(Query.gt(Query.excluded(files.edited_at), files.edited_at), Query.isDistinctFrom(Query.excluded(files.hash), files.hash)),
-      }),
-      Query.returning({ path: files.path }),
-    ),
-  );
-
-  if (written.length === 0) {
-    const maybeCurrent = await heldVersion(env, path);
-    const maybeCurrentHash = Option.flatMap(maybeCurrent, (current) => Option.fromNullOr(current.hash));
-    // Already the version held: nothing to change, and nothing for the sender to apply.
-    if (Option.isNone(maybeCurrentHash) && Option.isNone(maybeHash)) return json({ ok: true, unchanged: true });
-    if (Option.isSome(maybeCurrentHash) && Option.isSome(maybeHash) && maybeCurrentHash.value === maybeHash.value) {
-      return json({ ok: true, unchanged: true });
-    }
-    return json(
-      encodeConflict({
-        error: "a later edit is held",
-        currentHash: maybeCurrentHash,
-        currentEditedAt: Option.match(maybeCurrent, { onNone: () => 0, onSome: (current) => current.edited_at }),
-      }),
-      409,
-    );
-  }
-
-  await markSkill(env, skillOf(path));
-  // Every connected daemon syncs now rather than at its next poll — including the writer's, whose other
-  // folders need the change too.
-  await tellDaemonsChanged(env);
-  return json({ ok: true });
-}
-
-/**
- * A write that lands only on the version it names (`PutFileRequest.ifHash`), whatever the edit times, decided in one
- * statement so a write landing in between makes this one 409. It takes an edit time later than the version it replaces,
- * so every daemon pulls it.
- */
-async function putFileIfHash(
-  env: Env,
-  machineKey: string,
-  input: { readonly path: string; readonly maybeHash: Option.Option<string>; readonly maybeIfHash: Option.Option<string>; readonly editedAt: number },
-): Promise<Response> {
-  // The edit time the write takes, as MAX(sent, held + 1): the one sent, or one past the replaced version's when that is later.
-  const heldPlusOne = Function.add(files.edited_at, 1);
-  const editedAt = Query.case().when(Query.gt(heldPlusOne, input.editedAt), heldPlusOne).else(input.editedAt);
-  const written = Option.isNone(input.maybeIfHash)
-    ? await rows(
-        env.DB,
-        Query.insert(files, {
-          path: input.path,
-          ...encodeFileHash({ hash: input.maybeHash }),
-          seq: nextSeq(),
-          updated_at: Date.now(),
-          updated_by_key: machineKey,
-          edited_at: input.editedAt,
-        }).pipe(
-          SqliteQuery.onConflict(["path"], {
-            update: {
-              hash: Query.excluded(files.hash),
-              seq: nextSeq(),
-              updated_at: Query.excluded(files.updated_at),
-              updated_by_key: Query.excluded(files.updated_by_key),
-              edited_at: editedAt,
-            },
-            where: Query.isNull(files.hash),
-          }),
-          Query.returning({ path: files.path }),
-        ),
-      )
-    : await rows(
-        env.DB,
-        Query.update(files, {
-          ...encodeFileHash({ hash: input.maybeHash }),
-          seq: nextSeq(),
-          updated_at: Date.now(),
-          updated_by_key: machineKey,
-          edited_at: editedAt,
-        }).pipe(Query.where(Query.and(Query.eq(files.path, input.path), Query.eq(files.hash, input.maybeIfHash.value))), Query.returning({ path: files.path })),
-      );
-  if (written.length === 0) {
-    const maybeCurrent = await heldVersion(env, input.path);
-    const maybeCurrentHash = Option.flatMap(maybeCurrent, (current) => Option.fromNullOr(current.hash));
-    return json(
-      encodeConflict({
-        error: "the file does not hold the version named",
-        currentHash: maybeCurrentHash,
-        currentEditedAt: Option.match(maybeCurrent, { onNone: () => 0, onSome: (current) => current.edited_at }),
-      }),
-      409,
-    );
-  }
-  await markSkill(env, skillOf(input.path));
-  await tellDaemonsChanged(env);
-  return json({ ok: true });
-}
-
-/**
- * A skill whose last file was deleted is deleted: it leaves the list the dashboard shows, while staying
- * in the table so every daemon keeps syncing it and deletes its own copy. A file written to it again
- * brings it back.
- */
-async function markSkill(env: Env, skill: string): Promise<void> {
-  // A file is the skill's when its path is the skill's name or starts with it and a slash, as `skillOf` reads a path:
-  // every path from "<skill>/" up to "<skill>0", since "0" is the character after "/".
-  const ofSkill = Query.or(Query.eq(files.path, skill), Query.and(Query.gte(files.path, `${skill}/`), Query.lt(files.path, `${skill}0`)));
-  const liveFile = Query.select({ path: files.path }).pipe(Query.from(files), Query.where(Query.and(Query.isNotNull(files.hash), ofSkill)));
-  await batch(env.DB, [
-    Query.update(syncedSkills, encodeClearDeletedAt({ deleted_at: Option.none() })).pipe(
-      Query.where(Query.and(Query.eq(syncedSkills.skill, skill), Query.exists(liveFile))),
-    ),
-    Query.update(syncedSkills, { deleted_at: Function.coalesce(syncedSkills.deleted_at, Date.now()) }).pipe(
-      Query.where(Query.and(Query.eq(syncedSkills.skill, skill), Query.not(Query.exists(liveFile)))),
-    ),
-  ]);
-  await refreshDashboards(env, ["files", "synced_skills"]);
-}
-
-/** The next value of the change counter `files.seq`, read in the statement that writes it so two writes never share one. */
-const nextSeq = () => {
-  const latest = Table.alias(files, "latest");
-  return Function.add(Function.coalesce(Query.scalar(Query.select({ seq: Function.max(latest.seq) }).pipe(Query.from(latest))), 0), 1);
-};
-
-/** The version of `path` held now, for a write that was refused. */
-const heldVersion = (env: Env, path: string) =>
-  firstRow(env.DB, Query.select({ hash: files.hash, edited_at: files.edited_at }).pipe(Query.from(files), Query.where(Query.eq(files.path, path))));
 
 /** A folder and skill as one string, to compare a reported skill with a recorded one. */
 const skillKey = (folder: string, skill: string): string => JSON.stringify([folder, skill]);

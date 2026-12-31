@@ -68,9 +68,6 @@ const envOf = (db: Database): Env => ({
     return unused("HUB");
   },
   CF_VERSION_METADATA: { id: "", tag: "", timestamp: "" },
-  get CONTENT(): R2Bucket {
-    return unused("CONTENT");
-  },
 });
 
 const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -119,7 +116,6 @@ const keyedRows = (db: Database) =>
   UNION ALL SELECT 'account_readings', machine_key FROM account_readings
   UNION ALL SELECT 'session_first_reports', machine_key FROM session_first_reports
   UNION ALL SELECT 'machine_refinements', machine_key FROM machine_refinements
-  UNION ALL SELECT 'files', updated_by_key FROM files
   UNION ALL SELECT 'mcp_client_workflows', machine_key FROM mcp_client_workflows
   ORDER BY 1`,
       )
@@ -237,7 +233,7 @@ test("a daemon with a token from before machine keys moves every row to its Jive
   const first = await startSession(env, { token: TOKEN, machine: mac, maybeRetired: Option.none() });
   expect(first).toMatchObject({ status: 200, body: { id: "panda" } });
   const rows = keyedRows(db).filter((row) => row.tab !== "device_tokens" || row.key === mac.key);
-  expect(rows).toHaveLength(8);
+  expect(rows).toHaveLength(7);
   expect(rows.every((row) => row.key === mac.key)).toBe(true);
   expect(db.query("SELECT count(*) AS n FROM machines WHERE key = 'legacy:alex'").get()).toEqual({ n: 0 });
 

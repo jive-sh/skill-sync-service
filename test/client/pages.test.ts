@@ -87,15 +87,7 @@ const snapshot = {
   version: VERSION,
   publishedVersion: nullValue(),
   machineIds: { [NAMED]: "panda", [NO_ID]: nullValue() },
-  skills: [
-    {
-      name: "pr-watch",
-      files: [
-        { path: "pr-watch/SKILL.md", hash: "a".repeat(64), editedAt: 2, updatedByKey: NO_ID },
-        { path: "pr-watch/notes.md", hash: "b".repeat(64), editedAt: 1, updatedByKey: NAMED },
-      ],
-    },
-  ],
+  skills: [],
   accounts: [],
   machines: [
     {
@@ -106,7 +98,7 @@ const snapshot = {
       lastSeen: nullValue(),
       discordBot: nullValue(),
       slackBot: nullValue(),
-      folders: [folder([{ name: "pr-watch", synced: true, local: true, files: [] }])],
+      folders: [folder([{ name: "pr-watch", synced: false, local: true, files: [] }])],
     },
     {
       key: NO_ID,
@@ -157,9 +149,19 @@ test("the Skills & computers tab names each computer by its ID, or No ID, and ne
   const machines = textOf(elementById("machines"));
   expect(machines).toContain("panda");
   expect(machines).toContain("No ID");
-  // Who last edited each synced file: the named computer by its ID, the other as No ID.
-  expect(textOf(elementById("skills"))).toContain("last edited on No ID");
   expectNoKey(page);
+});
+
+test("each folder lists its skills by name, with no synced list, tick or file hash: which skills sync is the repository's to say", async () => {
+  deliver(snapshot);
+  await settle();
+  const machines = elementById("machines");
+  expect(textOf(machines)).toContain("1 skill");
+  expect([...machines.querySelectorAll(".skill")].map(textOf)).toEqual(["pr-watch"]);
+  // The only checkboxes are the folders' own.
+  expect(machines.querySelectorAll("input[type=checkbox]")).toHaveLength(2);
+  expect(Option.isNone(Option.fromNullOr(document.getElementById("skills")))).toBeTrue();
+  expect(textOf(machines)).not.toContain("synced");
 });
 
 test("renaming a computer with no ID shows an empty field, not its key", async () => {

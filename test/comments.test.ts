@@ -150,9 +150,6 @@ function makeEnv(DB: D1Database): Env {
       return unused("HUB");
     },
     CF_VERSION_METADATA: { id: "", tag: "", timestamp: "" },
-    get CONTENT(): R2Bucket {
-      return unused("CONTENT");
-    },
   };
 }
 
