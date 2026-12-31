@@ -12,6 +12,7 @@ import { reconcile } from "../src/comments/reconcile";
 import { MAX_WEBHOOK_BYTES, webhook } from "../src/comments/webhooks";
 import type { Env } from "../src/env";
 import type { Hub } from "../src/hub";
+import { FigmaSignIn } from "../src/oauth/figma";
 import { sha256Hex } from "../src/util";
 import { storageSql } from "./d1";
 
@@ -835,4 +836,177 @@ test("GitHub checks the signed repository ID and Confluence validates the tenant
   expect((await run(confluence, comment, jwt("context-qsh"))).status).toBe(403);
   await run(confluence, comment, jwt(await sha256Hex("POST&/comments/room&")));
   expect(sent).toEqual(["node", "5"]);
+});
+
+// Signing a daemon's comment watch in to Figma (`src/oauth/figma.ts`). Every secret starts with `private-`, so a test can
+// tell none reached a page or a link.
+
+const FIGMA_KEY = "B" + "k".repeat(86);
+const OTHER_KEY = "B" + "o".repeat(86);
+const FIGMA_STATE = `${FIGMA_KEY}.${"n".repeat(43)}`;
+const FIGMA_CHALLENGE = "c".repeat(43);
+const FIGMA_ORIGIN = "https://skill-sync.test";
+const figmaApp = { FIGMA_CLIENT_ID: "figma-client", FIGMA_CLIENT_SECRET: "private-secret" };
+
+const figmaDevice = (machineKey: string, connection: string): DaemonAttachment => ({
+  kind: "daemon",
+  machineKey,
+  deviceHash: "device",
+  connection,
+  version: Option.none(),
+  discordBot: Option.none(),
+  slackBot: Option.none(),
+});
+
+/** The hub's Figma sign-in over daemons connected with these attachments, and the fetch that stands for Figma's token endpoints. */
+function figmaWorld(devices: ReadonlyArray<DaemonAttachment>, options: { readonly app: boolean; readonly timeout: number } = { app: true, timeout: 25_000 }) {
+  const daemons = devices.map((attachment) => {
+    const sent: string[] = [];
+    return {
+      attachment,
+      sent,
+      socket: { readyState: Number(WebSocket.OPEN), deserializeAttachment: (): unknown => encodeAttachment(attachment), send: (message: string) => void sent.push(message) },
+    };
+  });
+  const asked: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+  const figma = { answer: (): Promise<Response> => Promise.resolve(Response.json({ access_token: "private-access", token_type: "bearer", expires_in: 7776000 })) };
+  const env = Object.assign(makeEnv(makeAuthD1(() => false)), options.app ? figmaApp : {});
+  const signIn = new FigmaSignIn(
+    { getWebSockets: (tag) => daemons.filter((d) => tag === `machine:${d.attachment.machineKey}`).map((d) => d.socket) },
+    env,
+    makeFetch(async (url, init) => {
+      asked.push({ url, init });
+      return await figma.answer();
+    }),
+    options.timeout,
+  );
+  const get = (path: string) => signIn.fetch(new Request(FIGMA_ORIGIN + path));
+  const callback = (params: Record<string, string>) => get("/figma/callback?" + new URLSearchParams(params).toString());
+  const token = (body: unknown) => signIn.fetch(new Request(FIGMA_ORIGIN + "/figma/token", { method: "POST", body: JSON.stringify(body) }));
+  return { daemons, asked, figma, signIn, get, callback, token };
+}
+
+const sentFigma = (sent: ReadonlyArray<string>) => sent.map((message) => JSON.parse(message));
+
+test("the Figma link sends the browser to Figma with this service's app, the daemon's state and challenge, and the watch's scopes", async () => {
+  const { get } = figmaWorld([]);
+  const response = await get(`/figma/sign-in?state=${FIGMA_STATE}&code_challenge=${FIGMA_CHALLENGE}`);
+  expect(response.status).toBe(302);
+  const location = new URL(Option.getOrThrow(Option.fromNullOr(response.headers.get("location"))));
+  expect(location.origin + location.pathname).toBe("https://www.figma.com/oauth");
+  expect(Object.fromEntries(location.searchParams)).toEqual({
+    client_id: "figma-client",
+    redirect_uri: FIGMA_ORIGIN + "/figma/callback",
+    scope: "current_user:read file_comments:read file_comments:write file_metadata:read",
+    state: FIGMA_STATE,
+    response_type: "code",
+    code_challenge: FIGMA_CHALLENGE,
+    code_challenge_method: "S256",
+  });
+  expect(response.headers.get("cache-control")).toBe("no-store");
+});
+
+test.each([
+  { name: "has no challenge", query: `state=${FIGMA_STATE}`, status: 400 },
+  { name: "names its state twice", query: `state=${FIGMA_STATE}&state=${FIGMA_STATE}&code_challenge=${FIGMA_CHALLENGE}`, status: 400 },
+  { name: "has a state naming no machine key", query: `state=someone&code_challenge=${FIGMA_CHALLENGE}`, status: 400 },
+])("a Figma link that $name sends the browser nowhere and says how to get a whole one", async ({ query, status }) => {
+  const response = await figmaWorld([]).get(`/figma/sign-in?${query}`);
+  expect([response.status, response.headers.has("location")]).toEqual([status, false]);
+  expect(await response.text()).toContain("Run skill-sync figma-login and open the whole link it prints.");
+});
+
+test("without the Figma app's ID and secret, the link and the token route both say Figma sign-in is not set up, and ask Figma nothing", async () => {
+  const { get, token, asked } = figmaWorld([], { app: false, timeout: 25_000 });
+  const page = await get(`/figma/sign-in?state=${FIGMA_STATE}&code_challenge=${FIGMA_CHALLENGE}`);
+  expect([page.status, page.headers.has("location")]).toEqual([503, false]);
+  expect(await page.text()).toContain("Figma sign-in isn't set up");
+  const refused = await token({ grantType: "refresh_token", refreshToken: "private-refresh" });
+  expect([refused.status, await refused.json()]).toEqual([404, { error: "Figma sign-in is not set up on this service" }]);
+  expect(asked).toEqual([]);
+});
+
+test("Figma's code goes to the one daemon its state names, and the page shows what that daemon kept, its words escaped", async () => {
+  const { daemons, signIn, callback } = figmaWorld([figmaDevice(FIGMA_KEY, "first"), figmaDevice(OTHER_KEY, "other")]);
+  const [mine, other] = daemons;
+  const pending = callback({ code: "private-code", state: FIGMA_STATE });
+  expect(sentFigma(mine!.sent)).toEqual([{ type: "figmaAuthorized", state: FIGMA_STATE, code: "private-code" }]);
+  expect(other!.sent).toEqual([]);
+  const result = { type: "figmaSignInResult", state: FIGMA_STATE, result: { ok: true, account: "The <b>owner</b>" } };
+  const forged = { type: "figmaSignInResult", state: FIGMA_STATE, result: { ok: false, reason: "said by another connection" } };
+  // Another connection's answer, the other machine's or an earlier one of this machine, settles nothing.
+  expect(signIn.receive(other!.attachment, forged)).toBeTrue();
+  expect(signIn.receive(figmaDevice(FIGMA_KEY, "earlier"), forged)).toBeTrue();
+  expect(signIn.receive(mine!.attachment, result)).toBeTrue();
+  const page = await pending;
+  const text = await page.text();
+  expect(page.status).toBe(200);
+  expect(text).toContain("Figma is connected");
+  expect(text).not.toContain("another connection");
+  expect(text).toContain("The &#60;b&#62;owner&#60;/b&#62;");
+  expect(text).not.toContain("private-");
+  expect(signIn.receive(mine!.attachment, { type: "commentAck", id: "1" })).toBeFalse();
+});
+
+test.each([
+  { name: "no daemon connected with its key", devices: () => [figmaDevice(OTHER_KEY, "other")], params: { code: "private-code", state: FIGMA_STATE }, status: 409 },
+  { name: "two daemons connected with its key", devices: () => [figmaDevice(FIGMA_KEY, "one"), figmaDevice(FIGMA_KEY, "two")], params: { code: "private-code", state: FIGMA_STATE }, status: 409 },
+  { name: "a state naming no machine key", devices: () => [figmaDevice(FIGMA_KEY, "one")], params: { code: "private-code", state: "someone" }, status: 400 },
+  { name: "no code", devices: () => [figmaDevice(FIGMA_KEY, "one")], params: { state: FIGMA_STATE }, status: 400 },
+])("a callback with $name reaches no daemon and keeps nothing", async ({ devices, params, status }) => {
+  const { daemons, callback } = figmaWorld(devices());
+  const page = await callback(params);
+  expect(page.status).toBe(status);
+  expect(daemons.flatMap((d) => d.sent)).toEqual([]);
+  expect(await page.text()).not.toContain("private-");
+});
+
+test("a state already on its way is refused a second time; a daemon's refusal, disconnection or silence each end the page with why", async () => {
+  const { daemons, signIn, callback } = figmaWorld([figmaDevice(FIGMA_KEY, "first")]);
+  const [mine] = daemons;
+  const first = callback({ code: "private-code", state: FIGMA_STATE });
+  const again = await callback({ code: "private-code-2", state: FIGMA_STATE });
+  expect([again.status, mine!.sent.length]).toEqual([409, 1]);
+  expect(await again.text()).toContain("already being used");
+  signIn.receive(mine!.attachment, { type: "figmaSignInResult", state: FIGMA_STATE, result: { ok: false, reason: "This computer is not waiting for this Figma link." } });
+  const refused = await first;
+  expect([refused.status, await refused.text()]).toEqual([400, expect.stringContaining("This computer is not waiting for this Figma link.")]);
+  const dropped = callback({ code: "private-code-3", state: FIGMA_STATE });
+  signIn.disconnected(mine!.attachment);
+  expect((await dropped).status).toBe(409);
+  const quiet = figmaWorld([figmaDevice(FIGMA_KEY, "first")], { app: true, timeout: 5 });
+  const silent = await quiet.callback({ code: "private-code", state: FIGMA_STATE });
+  expect([silent.status, await silent.text()]).toEqual([504, expect.stringContaining("skill-sync watching")]);
+});
+
+test("the token route adds the app's ID and secret as Figma asks, and gives back Figma's status and body inside a 200", async () => {
+  const { token, asked, figma } = figmaWorld([]);
+  const exchanged = await token({ grantType: "authorization_code", code: "private-code", codeVerifier: "private-verifier" });
+  expect([exchanged.status, exchanged.headers.get("cache-control")]).toEqual([200, "no-store"]);
+  expect(await exchanged.json()).toEqual({ answered: true, status: 200, body: { access_token: "private-access", token_type: "bearer", expires_in: 7776000 } });
+  await token({ grantType: "refresh_token", refreshToken: "private-refresh" });
+  expect(
+    asked.map(({ url, init }) => ({
+      url,
+      authorization: new Headers(init.headers).get("authorization"),
+      form: Object.fromEntries(new URLSearchParams(String(init.body))),
+    })),
+  ).toEqual([
+    {
+      url: "https://api.figma.com/v1/oauth/token",
+      authorization: "Basic " + btoa("figma-client:private-secret"),
+      form: { redirect_uri: FIGMA_ORIGIN + "/figma/callback", code: "private-code", grant_type: "authorization_code", code_verifier: "private-verifier" },
+    },
+    { url: "https://api.figma.com/v1/oauth/refresh", authorization: "Basic " + btoa("figma-client:private-secret"), form: { refresh_token: "private-refresh" } },
+  ]);
+  // Figma's limit or fault is Figma's, never the service's: a daemon would hold back all its requests for a 429 or 5xx.
+  figma.answer = () => Promise.resolve(Response.json({ status: 429, err: "Rate limit exceeded" }, { status: 429 }));
+  const limited = await token({ grantType: "refresh_token", refreshToken: "private-refresh" });
+  expect([limited.status, await limited.json()]).toEqual([200, { answered: true, status: 429, body: { status: 429, err: "Rate limit exceeded" } }]);
+  figma.answer = () => Promise.reject(new TypeError("fetch failed"));
+  const unreached = await token({ grantType: "refresh_token", refreshToken: "private-refresh" });
+  expect([unreached.status, await unreached.json()]).toEqual([200, { answered: false, reason: "Figma could not be reached within 8 seconds" }]);
+  const malformed = await token({ grantType: "password", password: "private-password" });
+  expect(malformed.status).toBe(400);
+  expect(asked).toHaveLength(4);
 });

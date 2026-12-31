@@ -22,7 +22,7 @@ const INVITE_LINK_TEMPLATE = discordInviteLink(APPLICATION_ID_PLACEHOLDER);
 /** Never cached: after a deploy, a reload must get the new page, not a stored copy of the old one. */
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" };
 
-const shell = (title: string, body: string, script: string): Response =>
+const shell = (title: string, body: string, script: string, status = 200): Response =>
   new Response(
     `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
 <style>
@@ -31,7 +31,7 @@ const shell = (title: string, body: string, script: string): Response =>
  button{font:inherit;padding:.6rem 1.2rem;border-radius:.4rem;border:1px solid currentColor;background:none;color:inherit;cursor:pointer}
  #status{margin-top:1rem;opacity:.75}
 </style></head><body>${body}<script type="module">${script}</script></body></html>`,
-    { headers: HTML_HEADERS },
+    { status, headers: HTML_HEADERS },
   );
 
 /** base64url is what WebAuthn speaks; the browser APIs want ArrayBuffers. */
@@ -141,6 +141,13 @@ document.getElementById("go").onclick = async () => {
 };`,
       ),
   });
+
+/**
+ * What became of a Figma sign-in, for the browser Figma sent back (`oauth/figma.ts`): a heading and plain sentences, every
+ * one escaped, since some come from the daemon.
+ */
+export const figmaPage = (input: { readonly status: number; readonly heading: string; readonly lines: ReadonlyArray<string> }): Response =>
+  shell(escapeHtml(input.heading), `<h1>${escapeHtml(input.heading)}</h1>${input.lines.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}`, "", input.status);
 
 const escapeHtml = (text: string): string => text.replace(/[<>&"]/g, (character) => `&#${character.charCodeAt(0)};`);
 

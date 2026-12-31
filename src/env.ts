@@ -35,3 +35,16 @@ export const skillsRepositoryVarsOf = (env: Env): { readonly maybeRepository: Op
     ({ SKILLS_REPOSITORY_ORGANIZATION }) => SKILLS_REPOSITORY_ORGANIZATION,
   ),
 });
+
+const FigmaAppEnv = Schema.Struct({ FIGMA_CLIENT_ID: Schema.NonEmptyString, FIGMA_CLIENT_SECRET: Schema.NonEmptyString });
+
+/**
+ * Worker secrets: the client ID and secret of the private Figma OAuth app the comment watch signs in with
+ * (`oauth/figma.ts`). Figma needs the secret to give and renew tokens, so it stays here and no daemon holds it. Unset,
+ * Figma sign-in says it is not set up.
+ */
+export const figmaAppOf = (env: Env): Option.Option<{ readonly clientId: string; readonly clientSecret: string }> =>
+  Option.map(Schema.decodeUnknownOption(FigmaAppEnv)(env), ({ FIGMA_CLIENT_ID, FIGMA_CLIENT_SECRET }) => ({
+    clientId: FIGMA_CLIENT_ID,
+    clientSecret: FIGMA_CLIENT_SECRET,
+  }));

@@ -90,6 +90,8 @@ export default {
         const maybeOpen = await openSignInRequest(env, requestId);
         return approvePage({ requestId, maybeMachineId: Option.map(maybeOpen, (open) => open.machineId) });
       }
+      // The Figma link `skill-sync figma-login` prints, and where Figma sends the browser back (`oauth/figma.ts`).
+      if (method === "GET" && (path === "/figma/sign-in" || path === "/figma/callback")) return hub(env).fetch(request);
       if (method === "POST" && path === "/login/options") return await loginOptions(request, env);
       if (method === "POST" && path === "/login/verify") return await loginVerify(request, env);
 
@@ -149,6 +151,8 @@ export default {
       if (caller.kind === "refused") return json({ error: caller.error }, caller.status);
       if (caller.kind === "anotherMachine") return json(caller.refusal, MACHINE_MISMATCH_STATUS);
       const { machineKey } = caller;
+      // Only a signed-in daemon asks Figma for tokens through this service's app.
+      if (method === "POST" && path === "/figma/token") return hub(env).fetch(request);
 
       if (method === "GET" && path === "/daemon") return await toHub(env, request, "daemon", Option.some({ machineKey, deviceHash: caller.deviceHash }));
       if (method === "POST" && path === "/folders") return await registerFolders(request, env, machineKey);

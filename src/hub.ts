@@ -44,6 +44,7 @@ import {
 import type { Env } from "./env";
 import { renameMachine } from "./machines";
 import { WorkflowHub } from "./mcp";
+import { FigmaSignIn } from "./oauth/figma";
 import { prefsFor } from "./prefs";
 import { readCookie } from "./session";
 import { forwardSlackTokens, slackBotFrom, slackTarget } from "./slack";
@@ -349,6 +350,7 @@ export class Hub extends DurableObject<Env> {
 
   private readonly workflows: WorkflowHub;
   private readonly comments: CommentDelivery;
+  private readonly figma: FigmaSignIn;
 
   override async alarm(): Promise<void> {
     await this.comments.alarm();
@@ -358,6 +360,7 @@ export class Hub extends DurableObject<Env> {
     super(ctx, env);
     this.workflows = new WorkflowHub(ctx, env);
     this.comments = new CommentDelivery(ctx, env);
+    this.figma = new FigmaSignIn(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -371,6 +374,7 @@ export class Hub extends DurableObject<Env> {
       }
     }
     if (path.startsWith("/comments/")) return this.comments.receive(request);
+    if (path.startsWith("/figma/")) return await this.figma.fetch(request);
     if (path === "/changed") {
       this.toDaemons(Option.none(), { type: "changed" });
       return new Response("", { status: 204 });
@@ -541,6 +545,7 @@ export class Hub extends DurableObject<Env> {
         }
         return;
       }
+      if (this.figma.receive(attachment, message)) return;
       if (message.type === "commentAck" && "id" in message && typeof message.id === "string") {
         await this.comments.acknowledge(attachment, message.id);
         return;
@@ -830,6 +835,7 @@ export class Hub extends DurableObject<Env> {
     if (Option.isSome(maybeAttachment) && maybeAttachment.value.kind === "daemon") {
       const attachment = maybeAttachment.value;
       this.workflows.disconnected(attachment);
+      this.figma.disconnected(attachment);
       const latest = Table.alias(deviceTokens, "latest");
       await rows(
         this.env.DB,

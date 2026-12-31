@@ -218,6 +218,36 @@ notifications. The server also compares recent reaction counts and rotates check
 The daemon still checks reactions and older conversations on its regular schedule. Google Docs
 uses replies for approvals. Only a currently authorized, unambiguous connection can acknowledge a pending event.
 
+## Sign a comment watch in to Figma
+
+`skill-sync figma-login` on a computer prints one link. The person opens it in any browser, allows access in Figma, and
+the page then names the Figma account that computer's comment watch reads and posts as. Figma's app needs its client
+secret to give and renew tokens ([Figma's OAuth apps](https://developers.figma.com/docs/rest-api/oauth-apps/)), so the
+secret stays in this service and no daemon holds it. The service keeps no code and no token.
+
+1. `GET /figma/sign-in?state=…&code_challenge=…` is the printed link. It sends the browser to Figma with the app's client
+   ID, the scopes `current_user:read file_comments:read file_comments:write file_metadata:read`, the daemon's state and
+   its PKCE challenge. The state is `<machine key>.<nonce>`.
+2. `GET /figma/callback` is where Figma sends the browser back. The hub hands the code to the one daemon connected with
+   the key the state names, and waits up to 25 seconds for what the daemon made of it. The page then says either which
+   account is signed in, or why nothing was kept and what to run. With no daemon connected for that key, or two, the
+   code goes nowhere.
+3. `POST /figma/token`, signed in as the daemon, exchanges the code with the PKCE verifier only that daemon holds, or
+   renews a refresh token. The service adds the client ID and secret with HTTP Basic, as Figma asks. Figma's status
+   and body come back inside an HTTP 200 (`FigmaTokenAnswer` in `@jive-sh/skill-sync`), so a Figma limit or fault is
+   never mistaken for this service's.
+
+Register the app once:
+
+1. On [figma.com/developers/apps](https://www.figma.com/developers/apps), create an app named `skill-sync` in the team
+   whose files the watch reads, and copy its client ID and client secret. Figma shows the secret only once.
+2. Under **OAuth credentials**, add the redirect URL `https://skill-sync.jive.sh/figma/callback`.
+3. Under **OAuth scopes**, select `current_user:read`, `file_comments:read`, `file_comments:write` and
+   `file_metadata:read`.
+4. Publish it as a **private** app. Figma does not review a private app, and it works for members of that team.
+5. Set the Worker secrets `FIGMA_CLIENT_ID` and `FIGMA_CLIENT_SECRET` to those two values. Until both are set,
+   the link page and `POST /figma/token` say Figma sign-in is not set up.
+
 ## Deploy the Worker
 
 A push to `main` runs the shared Jive pipeline. The production job builds the dashboard,
