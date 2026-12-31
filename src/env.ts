@@ -25,7 +25,7 @@ export const commentSourcesOf = (env: Env): Option.Option<string> =>
 export const devTokenOf = (env: Env): Option.Option<string> => Option.map(Schema.decodeUnknownOption(DevTokenEnv)(env), ({ DEV_TOKEN }) => DEV_TOKEN);
 
 /**
- * Worker variables, in `wrangler.jsonc`: the GitHub repository (`<owner>/<name>`) daemons sync skills through, and the
+ * Worker variables, in `alchemy.run.ts`: the GitHub repository (`<owner>/<name>`) daemons sync skills through, and the
  * Jive organization whose key reaches it over SSH (`skills-repository.ts`). Unset, daemons sync files through this service.
  */
 export const skillsRepositoryVarsOf = (env: Env): { readonly maybeRepository: Option.Option<string>; readonly maybeOrganization: Option.Option<string> } => ({

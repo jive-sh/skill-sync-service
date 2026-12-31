@@ -1,7 +1,9 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { Option } from "effect";
 import { chromium, type Browser, type Page } from "playwright-core";
-import { dashboardPage } from "../src/pages";
+import { dashboardPage } from "../../src/pages";
+
+setDefaultTimeout(30_000);
 
 /**
  * The Accounts tab in Chrome, at a phone's width and a laptop's, in both themes. The hub is simulated by one snapshot

@@ -43,11 +43,15 @@ const jsonOf = async (response: Response): Promise<unknown> => response.json();
 function jiveMachine() {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const exported = publicKey.export({ format: "der", type: "spki" });
-  const der = typeof exported === "string" ? Buffer.from(exported) : exported;
-  const key = der.subarray(-65).toString("base64url");
+  const der: Uint8Array = typeof exported === "string" ? new TextEncoder().encode(exported) : exported;
+  const point = der.subarray(-65);
+  let binary = "";
+  for (const byte of point) binary += String.fromCharCode(byte);
+  const key = btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   return {
     key,
-    sign: (message: string) => sign("sha256", Buffer.from(jiveSignedMessage(message)), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url"),
+    sign: (message: string) =>
+      sign("sha256", new TextEncoder().encode(jiveSignedMessage(message)), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url"),
   };
 }
 
@@ -55,7 +59,7 @@ function jiveMachine() {
 function retiredKey() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const key = Option.getOrThrow(Option.fromUndefinedOr(publicKey.export({ format: "jwk" }).x));
-  return { key, sign: (message: string) => sign(JSON.parse("null"), Buffer.from(message), privateKey).toString("base64url") };
+  return { key, sign: (message: string) => sign(JSON.parse("null"), new TextEncoder().encode(message), privateKey).toString("base64url") };
 }
 
 const envOf = (db: Database): Env => ({
@@ -196,7 +200,7 @@ test("every migration statement stays within D1's limits", () => {
   const overLimit = statements.filter(
     ({ statement }) =>
       1 + Option.match(Option.fromNullOr(statement.match(/\b(UNION|INTERSECT|EXCEPT)\b/gi)), { onNone: () => 0, onSome: (matches) => matches.length }) > 5 ||
-      Buffer.byteLength(statement) > 100_000,
+      new TextEncoder().encode(statement).byteLength > 100_000,
   );
   expect(overLimit).toEqual([]);
 });

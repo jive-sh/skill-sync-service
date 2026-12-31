@@ -1,13 +1,19 @@
 {
+  "$schema": "./package.schema.json",
   "name": "@jive-sh/skill-sync-service",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "license": "MIT",
   "description": "The service behind @jive-sh/skill-sync: the skills repository's latest commit, passkey login, and the file index in D1 with contents in R2 for daemons that sync through it.",
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.3"
+  },
   "devDependencies": {
     "@cfworker/json-schema": "4.1.9",
-    "@cloudflare/workers-types": "^4.20250204.0",
+    "@cloudflare/workers-types": "^5.20261227.1",
     "@effect/sql-d1": "4.2.3",
     "@effect/sql-sqlite-do": "4.2.3",
     "@happy-dom/global-registrator": "21.0.4",
@@ -15,30 +21,42 @@
     "@jive-sh/workflow-platform": "0.7.0",
     "@modelcontextprotocol/sdk": "1.32.3",
     "@simplewebauthn/server": "^14.0.3",
-    "@types/bun": "1.3.14",
+    "@types/bun": "^1.5.0",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
-    "effect": "4.2.3",
     "effect-qb": "0.26.1",
     "elkjs": "0.12.2",
+    "jive-abstract-backend-cloudflare": "0.4.0",
     "playwright-core": "1.65.0",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "typescript": "^5.9.3",
     "workflow-renderer": "npm:@jive-sh/workflow-platform@4.0.2",
-    "wrangler": "^4.0.0",
     "zod": "4.6.7"
   },
   "scripts": {
-    "jive:cicd:build:plan": "bun ci/build-plan.ts",
-    "jive:cicd:build": "bun run build:client && wrangler deploy --dry-run --outdir dist",
-    "jive:cicd:audit": "tsc --noEmit -p ci/tsconfig.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p src/client/tsconfig.json && bun test ./test/no-raw-sql.test.ts ./test/cicd-plan.test.ts ./test/deploy.test.ts ./test/mcp.test.ts ./test/discord-invite.test.ts ./test/slack.test.ts ./test/comments.test.ts ./test/skills-repository.test.ts ./test/machines.test.ts ./test/pages.test.ts ./test/workflow-diagram.test.ts && bun test ./test/workflows-tab.test.ts --timeout 20000 && bun test ./test/workflow-gestures.test.ts --timeout 30000 && bun test ./test/accounts-tab.test.ts --timeout 30000",
-    "jive:cicd:deploy:plan": "bun ci/deploy-plan.ts",
-    "jive:cicd:upload-artifacts": "true",
-    "jive:cicd:deploy": "bun run build:client && bun ci/deploy.ts",
-    "schema": "wrangler d1 migrations apply jive-skill-sync-db --remote",
-    "dev": "bun run build:client && wrangler dev --port 8799 --local",
+    "jive:cicd:build:plan": "jive-backend-cloudflare cicd build-plan",
+    "jive:cicd:build": "bun run build:client && jive-backend-cloudflare cicd build",
+    "jive:cicd:audit": "jive-backend-cloudflare cicd audit",
+    "jive:cicd:deploy:plan": "jive-backend-cloudflare cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-backend-cloudflare cicd upload-artifacts",
+    "jive:cicd:deploy": "bun run build:client && jive-backend-cloudflare cicd deploy",
+    "dev": "bun run build:client && bun x alchemy dev",
     "build:client": "bun build src/client/refinement.tsx src/client/workflows.tsx --outdir public --production --minify --splitting --target browser"
+  },
+  "jive": {
+    "cloudflare": {
+      "organization": "jive-sh",
+      "connection": "cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft",
+      "deploymentName": "jive-skill-sync",
+      "d1DatabaseId": "dfdfeddf-7624-4bb9-84f5-4044c2518736",
+      "url": "https://skill-sync.jive.sh/",
+      "environments": {
+        "Production": {
+          "adopt": true
+        }
+      }
+    }
   },
   "patchedDependencies": {
     "@jive-sh/workflow-platform@0.7.0": "patches/@jive-sh%2Fworkflow-platform@0.7.0.patch"

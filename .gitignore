@@ -1,9 +1,11 @@
 node_modules
 dist
+.alchemy
 .wrangler
 .e2e
 .test-home
 .dev.vars*
 .env*
 .DS_Store
+package.schema.json
 public

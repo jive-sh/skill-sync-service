@@ -3,7 +3,9 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { Option, Predicate } from "effect";
 import { generateKeyPairSync } from "node:crypto";
 import { runInThisContext } from "node:vm";
-import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from "../src/pages";
+import "react";
+import "react-dom/client";
+import { approvePage, dashboardPage, mcpPage, registerPage, signInPage } from "../../src/pages";
 
 /**
  * People see a computer by its ID, never its Jive machine key. These tests run the dashboard's own script in a DOM, feed
@@ -138,8 +140,11 @@ beforeAll(() => {
   runInThisContext(script.replace("</script></body></html>", ""));
   Option.getOrThrow(FakeSocket.maybeLast).onopen();
 });
+let maybeMountedRefinement: Option.Option<{ readonly unmount: () => void }> = Option.none();
+
 afterAll(async () => {
-  const { maybeRefinementRoot } = await import("../src/client/refinement.tsx");
+  Option.map(maybeMountedRefinement, (root) => root.unmount());
+  const { maybeRefinementRoot } = await import("../../src/client/refinement.tsx");
   Option.map(maybeRefinementRoot, (root) => root.unmount());
   await new Promise<void>((resolve) => setImmediate(resolve));
   await GlobalRegistrator.unregister();
@@ -224,7 +229,10 @@ test("the Skill refinement tab heads each computer with its ID, or No ID, and ne
       },
     },
   });
-  await import("../src/client/refinement.tsx");
+  const refinementModule = await import("../../src/client/refinement.tsx");
+  if (Option.isNone(refinementModule.maybeRefinementRoot)) {
+    maybeMountedRefinement = refinementModule.mountRefinement();
+  }
   await settle();
   const tab = elementById("refinement");
   const headings = [...tab.querySelectorAll("strong")].map(textOf);

@@ -147,7 +147,12 @@ document.getElementById("go").onclick = async () => {
  * one escaped, since some come from the daemon.
  */
 export const figmaPage = (input: { readonly status: number; readonly heading: string; readonly lines: ReadonlyArray<string> }): Response =>
-  shell(escapeHtml(input.heading), `<h1>${escapeHtml(input.heading)}</h1>${input.lines.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}`, "", input.status);
+  shell(
+    escapeHtml(input.heading),
+    `<h1>${escapeHtml(input.heading)}</h1>${input.lines.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}`,
+    "",
+    input.status,
+  );
 
 const escapeHtml = (text: string): string => text.replace(/[<>&"]/g, (character) => `&#${character.charCodeAt(0)};`);
 

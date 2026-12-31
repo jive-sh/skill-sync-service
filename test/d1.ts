@@ -88,11 +88,11 @@ function makeStatement(
     bind: (...nextValues) => makeStatement(db, sql, toBindings(nextValues), maybeOnExecuted),
     run: async () => JSON.parse(JSON.stringify(execute())),
     all: async () => JSON.parse(JSON.stringify(execute())),
-    first: async (colName) => {
+    first: async (...args: ReadonlyArray<string>) => {
       const result = execute();
       const maybeRow = Option.fromUndefinedOr(result.results[0]);
       if (Option.isNone(maybeRow)) return JSON.parse("null");
-      const maybeCol = Option.fromUndefinedOr(colName);
+      const maybeCol = Option.fromUndefinedOr(args[0]);
       if (Option.isSome(maybeCol)) {
         const row = maybeRow.value;
         return maybeCol.value in row ? JSON.parse(JSON.stringify(row[maybeCol.value])) : JSON.parse("null");

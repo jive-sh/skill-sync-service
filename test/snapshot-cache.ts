@@ -218,7 +218,7 @@ test("skill-sync list is answered from the hub's cache, and a file write is seen
   const put = await fetch(`${endpoint}/files`, {
     method: "PUT",
     headers,
-    body: JSON.stringify({ path: "cached-list/SKILL.md", hash, content: Buffer.from(text).toString("base64"), editedAt: 1_000 }),
+    body: JSON.stringify({ path: "cached-list/SKILL.md", hash, content: btoa(String.fromCharCode(...new TextEncoder().encode(text))), editedAt: 1_000 }),
   });
   expect(put.status).toBe(200);
   const after = Option.getOrThrow(Option.fromUndefinedOr((await list()).skills[0]));
@@ -255,7 +255,7 @@ test("a hub that lost its memory takes the tables no write changed from its stor
   await fetch(`${endpoint}/files`, {
     method: "PUT",
     headers,
-    body: JSON.stringify({ path: "cached-list/notes.md", hash, content: Buffer.from(text).toString("base64"), editedAt: 2_000 }),
+    body: JSON.stringify({ path: "cached-list/notes.md", hash, content: btoa(String.fromCharCode(...new TextEncoder().encode(text))), editedAt: 2_000 }),
   });
   const afterWrite = log.length;
   const maybeCached = Option.fromUndefinedOr((await list()).skills.find((skill) => skill.name === "cached-list"));

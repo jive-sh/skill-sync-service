@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { Option, Schema } from "effect";
-import { activity, groupedActivity } from "./activity-fixture";
+import { activity, groupedActivity } from "./client/activity-fixture";
 import { encodeAttachment, type DaemonAttachment } from "../src/attachment";
 import type { Env } from "../src/env";
 import type { Hub } from "../src/hub";
@@ -48,6 +48,8 @@ function makeSqlStorage(db: Database): SqlStorage {
         get rowsWritten(): number {
           return 0;
         },
+        close: () => {},
+        [Symbol.dispose]: () => {},
         [Symbol.iterator]: () => unused("SqlStorageCursor[Symbol.iterator]"),
       };
     },
@@ -98,6 +100,9 @@ function makeState(sql: SqlStorage, getWebSockets: (tag: string) => WebSocket[])
     get facets(): DurableObjectFacets {
       return unused("DurableObjectState.facets");
     },
+    get exports(): Cloudflare.Exports {
+      return unused("DurableObjectState.exports");
+    },
     blockConcurrencyWhile: (callback) => callback(),
     acceptWebSocket: () => unused("DurableObjectState.acceptWebSocket"),
     setWebSocketAutoResponse: () => unused("DurableObjectState.setWebSocketAutoResponse"),
@@ -129,11 +134,13 @@ class FakeDaemonSocket extends EventTarget implements WebSocket {
   readonly CLOSING = 2;
   readonly CLOSED = 3;
   readonly url = "wss://skill-sync.example/daemon";
+  readonly URL = "wss://skill-sync.example/daemon";
   readonly bufferedAmount = 0;
   readonly extensions = "";
   readonly protocol = "";
+  readonly isPaused = false;
   binaryType: "arraybuffer" | "blob" = "arraybuffer";
-  readyState = 1;
+  readyState: 0 | 1 | 2 | 3 = 1;
   onopen: WebSocket["onopen"] = JSON.parse("null");
   onmessage: WebSocket["onmessage"] = JSON.parse("null");
   onerror: WebSocket["onerror"] = JSON.parse("null");
@@ -163,6 +170,17 @@ class FakeDaemonSocket extends EventTarget implements WebSocket {
   }
   close(): void {
     this.readyState = 3;
+  }
+  ping(): void {}
+  pong(): void {}
+  terminate(): void {
+    this.readyState = 3;
+  }
+  pause(): boolean {
+    return false;
+  }
+  resume(): boolean {
+    return false;
   }
 }
 
@@ -275,7 +293,7 @@ test("only dashboard sessions issue and revoke scoped tokens, which MCP cannot r
   const { token, id } = await issue();
   expect(Option.fromNullOr((await admin()).headers.get("cache-control"))).toEqual(Option.some("no-store"));
   expect(await (await admin()).text()).not.toContain(token);
-  expect(db.serialize().includes(Buffer.from(token))).toBe(false);
+  expect(new TextDecoder("latin1").decode(db.serialize()).includes(token)).toBe(false);
   expect((await post("opaque", hello)).status).toBe(401);
   expect((await post(token, hello, { origin: "https://bad.test" })).status).toBe(403);
   expect((await post(token, hello, { "mcp-protocol-version": "invalid" })).status).toBe(400);
@@ -529,8 +547,8 @@ test.each([
   const response = await pending;
   expect(Option.fromNullOr(response.headers.get("cache-control"))).toEqual(Option.some("no-store"));
   expect(await jsonOf(response)).toEqual(snapshot);
-  expect(db.serialize().includes(Buffer.from("Task 37"))).toBeFalse();
-  expect(db.serialize().includes(Buffer.from("Studio"))).toBeFalse();
+  expect(new TextDecoder("latin1").decode(db.serialize()).includes("Task 37")).toBeFalse();
+  expect(new TextDecoder("latin1").decode(db.serialize()).includes("Studio")).toBeFalse();
 });
 
 test("rejects unadvertised data, oversized UTF-8 responses, wrong workflows and unavailable activity", async () => {

@@ -1,0 +1,10 @@
+{
+  "extends": "../../src/client/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@jive-sh/workflow-platform/dashboard": ["../../node_modules/@jive-sh/workflow-platform/src/dashboard/index.tsx"],
+      "@jive-sh/workflow-platform/dashboard/dashboard.css": ["../../node_modules/@jive-sh/workflow-platform/src/dashboard/dashboard.css"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.tsx"]
+}

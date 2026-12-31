@@ -93,7 +93,9 @@ export class FigmaSignIn {
 
   disconnected(device: DaemonAttachment): void {
     for (const item of this.waiting.values()) {
-      if (item.connection === device.connection) item.finish(notConnected("Your computer disconnected from skill-sync before it could finish signing in to Figma."));
+      if (item.connection === device.connection) {
+        item.finish(notConnected("Your computer disconnected from skill-sync before it could finish signing in to Figma."));
+      }
     }
   }
 
@@ -104,7 +106,10 @@ export class FigmaSignIn {
       return figmaPage({
         status: 503,
         heading: "Figma sign-in isn't set up",
-        lines: ["This skill-sync service has no Figma app yet, so it can't send you to Figma.", "Nothing was changed. Once the app is set up, run skill-sync figma-login again."],
+        lines: [
+          "This skill-sync service has no Figma app yet, so it can't send you to Figma.",
+          "Nothing was changed. Once the app is set up, run skill-sync figma-login again.",
+        ],
       });
     }
     const maybeState = Option.filter(single(url, "state"), (state) => STATE.test(state));
@@ -113,7 +118,10 @@ export class FigmaSignIn {
       return figmaPage({
         status: 400,
         heading: "This isn't a Figma sign-in link",
-        lines: ["The link is missing part of what skill-sync figma-login prints, often because it was copied only in part.", "Run skill-sync figma-login and open the whole link it prints."],
+        lines: [
+          "The link is missing part of what skill-sync figma-login prints, often because it was copied only in part.",
+          "Run skill-sync figma-login and open the whole link it prints.",
+        ],
       });
     }
     const figma = new URL(AUTHORIZE_URL);
@@ -137,7 +145,7 @@ export class FigmaSignIn {
   private async callback(url: URL): Promise<Response> {
     const maybeCode = Option.filter(single(url, "code"), (code) => code.length > 0 && code.length <= 1024);
     const maybeState = single(url, "state");
-    const maybeKey = Option.flatMap(maybeState, (state) => Option.fromNullishOr(STATE.exec(state)?.[1]));
+    const maybeKey = Option.flatMap(maybeState, (state) => Option.flatMap(Option.fromNullOr(STATE.exec(state)), (match) => Option.fromUndefinedOr(match[1])));
     if (Option.isNone(maybeCode) || Option.isNone(maybeState) || Option.isNone(maybeKey)) {
       return figmaPage({
         status: 400,
@@ -163,7 +171,9 @@ export class FigmaSignIn {
       );
     }
     if (this.waiting.has(state)) return notConnected("This link is already being used to sign in.");
-    if (this.waiting.size >= WAITING_MAX) return figmaPage({ status: 503, heading: "Figma isn't connected", lines: ["skill-sync is busy signing in other computers.", SIGN_IN_AGAIN] });
+    if (this.waiting.size >= WAITING_MAX) {
+      return figmaPage({ status: 503, heading: "Figma isn't connected", lines: ["skill-sync is busy signing in other computers.", SIGN_IN_AGAIN] });
+    }
     const { socket, device } = maybeOnly.value;
     return await new Promise<Response>((resolve) => {
       const finish = (page: Response) => {
@@ -207,7 +217,12 @@ export class FigmaSignIn {
     const body = maybeBody.value;
     const form =
       body.grantType === "authorization_code"
-        ? new URLSearchParams({ redirect_uri: url.origin + CALLBACK_PATH, code: body.code, grant_type: "authorization_code", code_verifier: body.codeVerifier })
+        ? new URLSearchParams({
+            redirect_uri: url.origin + CALLBACK_PATH,
+            code: body.code,
+            grant_type: "authorization_code",
+            code_verifier: body.codeVerifier,
+          })
         : new URLSearchParams({ refresh_token: body.refreshToken });
     const basic = btoa(`${maybeApp.value.clientId}:${maybeApp.value.clientSecret}`);
     const answer = await this.send(body.grantType === "authorization_code" ? TOKEN_URL : REFRESH_URL, {

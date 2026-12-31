@@ -1,10 +1,12 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { Option, Schema } from "effect";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
-import { workflowDiagram } from "../src/client/workflow-diagram";
-import { dashboardPage } from "../src/pages";
-import type { WorkflowGraph } from "../src/workflow-graphs";
+import { workflowDiagram } from "../../src/client/workflow-diagram";
+import { dashboardPage } from "../../src/pages";
+import type { WorkflowGraph } from "../../src/workflow-graphs";
 import { activity, groupedActivity, modelGroups, modelReadings } from "./activity-fixture";
+
+setDefaultTimeout(30_000);
 
 const nullWorkflow = Schema.encodeSync(Schema.Struct({ workflow: Schema.OptionFromNullOr(Schema.String) }))({ workflow: Option.none() });
 const nullValue = (): unknown => JSON.parse("null");

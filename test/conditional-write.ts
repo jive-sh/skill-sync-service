@@ -53,7 +53,7 @@ function put(path: string, maybeText: Option.Option<string>, editedAt: number, c
     path,
     editedAt,
     hash: Option.map(maybeText, hashOf),
-    content: Option.map(maybeText, (text) => Buffer.from(text).toString("base64")),
+    content: Option.map(maybeText, (text) => btoa(String.fromCharCode(...new TextEncoder().encode(text)))),
   };
   const body =
     condition.kind === "unconditional"

@@ -1,8 +1,12 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { Option, Schema } from "effect";
-import type { WorkflowGraph } from "../src/workflow-graphs";
+import { createElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { WorkflowGraph } from "../../src/workflow-graphs";
 import { activity, groupedActivity } from "./activity-fixture";
+
+setDefaultTimeout(30_000);
 
 const nullWorkflow = Schema.encodeSync(Schema.Struct({ workflow: Schema.OptionFromNullOr(Schema.String) }))({ workflow: Option.none() });
 const nullValue = (): unknown => JSON.parse("null");
@@ -94,7 +98,7 @@ beforeAll(async () => {
   Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 160 });
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 56 });
   Object.assign(globalThis, { matchMedia: window.matchMedia.bind(window) });
-  await import("../src/client/workflows.tsx");
+  await import("../../src/client/workflows.tsx");
 });
 
 beforeEach(async () => {
@@ -112,7 +116,7 @@ afterEach(async () => {
   await until(() => Option.isNone(Option.fromNullOr(tab().firstChild)));
 });
 afterAll(async () => {
-  const { maybeWorkflowsRoot } = await import("../src/client/workflows.tsx");
+  const { maybeWorkflowsRoot } = await import("../../src/client/workflows.tsx");
   Option.map(maybeWorkflowsRoot, (root) => root.unmount());
   Reflect.deleteProperty(window, "skillSyncWorkflows");
   // React schedules work on the next event loop turn, even when the tab already rendered nothing.
@@ -272,9 +276,7 @@ test("refresh replaces model readings and rejects private data before rendering 
 }, 30_000);
 
 test("Skill refinement shows the shared activity diagram with the SQLite dashboard's step records and links", async () => {
-  const { createRoot } = await import("react-dom/client");
-  const { createElement } = await import("react");
-  const { RefinementSteps } = await import("../src/client/refinement.tsx");
+  const { RefinementSteps } = await import("../../src/client/refinement.tsx");
   const original = globalThis.IntersectionObserver;
   let maybeShow: Option.Option<() => void> = Option.none();
   Object.assign(globalThis, {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Option, Schema } from "effect";
-import { workflowDiagram } from "../src/client/workflow-diagram";
-import { decodeActivity } from "../src/workflow-activity";
+import { workflowDiagram } from "../../src/client/workflow-diagram";
+import { decodeActivity } from "../../src/workflow-activity";
 import { activity, groupedActivity, modelReadings } from "./activity-fixture";
 
 const nullWorkflow = Schema.encodeSync(Schema.Struct({ workflow: Schema.OptionFromNullOr(Schema.String) }))({ workflow: Option.none() });

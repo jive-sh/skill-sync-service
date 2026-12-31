@@ -1,13 +1,7 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
-    "lib": ["ESNext", "DOM", "DOM.Iterable"],
-    "jsx": "react-jsx",
-    "types": ["bun", "@cloudflare/workers-types"],
-    "paths": {
-      "@jive-sh/workflow-platform/dashboard": ["../node_modules/@jive-sh/workflow-platform/src/dashboard/index.tsx"],
-      "@jive-sh/workflow-platform/dashboard/dashboard.css": ["../node_modules/@jive-sh/workflow-platform/src/dashboard/dashboard.css"]
-    }
+    "types": ["bun", "@cloudflare/workers-types"]
   },
-  "include": ["**/*.ts", "**/*.tsx"]
+  "include": ["*.ts"]
 }

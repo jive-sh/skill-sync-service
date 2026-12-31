@@ -1,5 +1,5 @@
 import { Option, Schema } from "effect";
-import type { Activity } from "../src/workflow-activity";
+import type { Activity } from "../../src/workflow-activity";
 
 const stats = { total: 9500, p50: 3000, p90: 5000, p99: 5500 };
 const nullWaitCpu = Schema.encodeSync(

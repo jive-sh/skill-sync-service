@@ -280,8 +280,13 @@ function RefinementTab({ source }: { readonly source: RefinementSource }) {
   );
 }
 
-const maybeSource = readWindowRefinementSource();
-const maybeRoot = Option.fromNullOr(document.getElementById("refinement"));
-export const maybeRefinementRoot: Option.Option<Root> =
-  Option.isSome(maybeSource) && Option.isSome(maybeRoot) ? Option.some(createRoot(maybeRoot.value)) : Option.none();
-if (Option.isSome(maybeSource) && Option.isSome(maybeRefinementRoot)) maybeRefinementRoot.value.render(<RefinementTab source={maybeSource.value} />);
+export function mountRefinement(): Option.Option<Root> {
+  const maybeSource = readWindowRefinementSource();
+  const maybeRoot = Option.fromNullOr(document.getElementById("refinement"));
+  if (Option.isNone(maybeSource) || Option.isNone(maybeRoot)) return Option.none();
+  const root = createRoot(maybeRoot.value);
+  root.render(<RefinementTab source={maybeSource.value} />);
+  return Option.some(root);
+}
+
+export const maybeRefinementRoot: Option.Option<Root> = mountRefinement();
