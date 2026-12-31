@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Option } from "effect";
-import { deploymentCredentials, waitForD1Access } from "../ci/deploy";
+import { deploymentCredentials, maskSecretCommand, waitForD1Access } from "../ci/deploy";
 
 const env = { ACTIONS_ID_TOKEN_REQUEST_URL: "https://example.test/id?job=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "job" };
 const variables = { CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "test_value" };
@@ -101,4 +101,26 @@ test("a token D1 never accepts fails the deploy once the wait is over", async ()
   await expect(d1.wait(6000)).rejects.toThrow("The deploy token never became usable for D1: Cloudflare still refused it after 6 s (HTTP 403).");
   expect(d1.calls).toHaveLength(4);
   expect(d1.sleeps).toEqual([2000, 2000, 2000]);
+});
+
+test("maskSecretCommand formats single-line secrets as a GitHub Actions mask command", () => {
+  expect(maskSecretCommand("cf_token-123")).toBe("::add-mask::cf_token-123");
+});
+
+test("maskSecretCommand escapes CR, LF, CRLF, and percent characters without double-escaping", () => {
+  expect(maskSecretCommand("first line\nsecond line\n")).toBe("::add-mask::first line%0Asecond line%0A");
+  expect(maskSecretCommand("first\r\nsecond")).toBe("::add-mask::first%0D%0Asecond");
+  expect(maskSecretCommand("first\rsecond")).toBe("::add-mask::first%0Dsecond");
+  expect(maskSecretCommand("100%0A%0D%25")).toBe("::add-mask::100%250A%250D%2525");
+  expect(maskSecretCommand("50%\n100%")).toBe("::add-mask::50%25%0A100%25");
+});
+
+test("maskSecretCommand keeps embedded workflow command injection attempts on one escaped line", () => {
+  const lfInjected = maskSecretCommand("secret\n::error::injected");
+  expect(lfInjected).toBe("::add-mask::secret%0A::error::injected");
+  expect(lfInjected).not.toMatch(/[\r\n]/);
+
+  const crlfInjected = maskSecretCommand("secret%25\r\n::error::injected\r::warning::second");
+  expect(crlfInjected).toBe("::add-mask::secret%2525%0D%0A::error::injected%0D::warning::second");
+  expect(crlfInjected).not.toMatch(/[\r\n]/);
 });

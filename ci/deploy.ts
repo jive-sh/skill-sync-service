@@ -112,6 +112,15 @@ export async function waitForD1Access(
   }
 }
 
+/**
+ * Formats a GitHub Actions `::add-mask::` workflow command for `value`. A command ends with its line, so `%`, `\r`, and
+ * `\n` are escaped the same way GitHub's toolkit and `jive-sh/jive`'s `setup-secrets` action do; otherwise a line break
+ * would leak subsequent lines to the job log or inject another workflow command.
+ */
+export function maskSecretCommand(value: string): string {
+  return `::add-mask::${value.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}`;
+}
+
 function readProcessEnv(): Record<string, string> {
   return Rec.getSomes(Rec.map(process.env, Option.fromUndefinedOr));
 }
@@ -120,7 +129,7 @@ if (import.meta.main) {
   // This ID selects the Jive account. Only the signed deploy job has a grant on this Worker.
   const baseEnv = readProcessEnv();
   const variables = await deploymentCredentials("cloudflare:jd7bbgawdzscjkt4v8ne88b5r98mgeft", baseEnv);
-  console.log("::add-mask::" + variables.CLOUDFLARE_API_TOKEN);
+  process.stdout.write(`${maskSecretCommand(variables.CLOUDFLARE_API_TOKEN)}\n`);
   const wranglerModule: unknown = await import("../wrangler.jsonc");
   const parsed = z.object({ default: z.object({ d1_databases: z.array(z.object({ database_id: z.string() })).length(1) }) }).parse(wranglerModule).default;
   const maybeDatabase = Option.fromUndefinedOr(parsed.d1_databases[0]);
