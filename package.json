@@ -37,7 +37,7 @@
   "scripts": {
     "jive:cicd:build:plan": "jive-backend-cloudflare cicd build-plan",
     "jive:cicd:build": "bun run build:client && jive-backend-cloudflare cicd build",
-    "jive:cicd:audit": "test \"$GITHUB_ACTIONS\" = true && test -n \"$RUNNER_TEMP\" && mkdir \"$RUNNER_TEMP/skill-sync\" && env -i PATH=\"$PATH\" HOME=\"$RUNNER_TEMP/skill-sync\" CI=true JIVE_BUILD_TARGET=linux-x64 JIVE_CI_TELEMETRY_DISABLED=1 sh -ec 'cd \"$HOME\" && git init -q && git fetch --no-tags --depth=1 https://github.com/jive-sh/skill-sync.git fa7ac2d35d1ff8f09487466f1f3bebae9f90eb24 && git rev-parse \"FETCH_HEAD^{tree}\" | grep -Fx 3888eda5354f33514338933e786daad07002db96 && git checkout -q --detach FETCH_HEAD && bun install --frozen-lockfile && bun run jive:cicd:build' && JIVE_AUDIT_FULL=1 jive-backend-cloudflare cicd audit",
+    "jive:cicd:audit": "test \"$GITHUB_ACTIONS\" = true && test -n \"$RUNNER_TEMP\" && mkdir \"$RUNNER_TEMP/skill-sync\" && env -i PATH=\"$PATH\" HOME=\"$RUNNER_TEMP/skill-sync\" CI=true JIVE_BUILD_TARGET=linux-x64 JIVE_CI_TELEMETRY_DISABLED=1 sh -ec 'cd \"$HOME\" && git init -q && git fetch --no-tags --depth=1 https://github.com/jive-sh/skill-sync.git 4083ba1c43dd44eed842c9bd2b546cb2a5f0486f && git rev-parse \"FETCH_HEAD^{tree}\" | grep -Fx e92f3a344dee770f602007473dbf75460883727d && git checkout -q --detach FETCH_HEAD && bun install --frozen-lockfile && bun run jive:cicd:build' && JIVE_AUDIT_FULL=1 jive-backend-cloudflare cicd audit",
     "jive:cicd:deploy:plan": "jive-backend-cloudflare cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-backend-cloudflare cicd upload-artifacts",
     "jive:cicd:deploy": "bun run build:client && jive-backend-cloudflare cicd deploy",
