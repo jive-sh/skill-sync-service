@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { Option, Schema } from "effect";
+import { Option } from "effect";
 import { rows } from "../src/database";
 import { decodeFolderRows, folderSnapshotQuery, folderStatusUpdate, folderView } from "../src/folder-status";
 import { d1, migratedDatabase } from "./d1";
 
-const noValue = Schema.encodeSync(Schema.OptionFromNullOr(Schema.Never))(Option.none());
+const nullValue = (): unknown => JSON.parse("null");
 const failed = { type: "status", folder: "/skills", state: "attention", detail: "Not syncing" };
 
 test("old rows, reconnects, a daemon downgrade and recovery preserve folder identity and last activity", async () => {
@@ -25,7 +25,7 @@ test("old rows, reconnects, a daemon downgrade and recovery preserve folder iden
     await rows(binding, update);
     return await read();
   };
-  const idle = { path: "/skills", enabled: true, state: "idle", detail: noValue, lastActivity: noValue, lastActivityAt: noValue } as const;
+  const idle = { path: "/skills", enabled: true, state: "idle", detail: nullValue(), lastActivity: nullValue(), lastActivityAt: nullValue() } as const;
   const legacy = { ...idle, state: "attention", detail: failed.detail } as const;
   expect(await read()).toEqual([legacy, idle]);
   const activity = { lastActivity: "pulled 1 file", lastActivityAt: 10 };
@@ -43,7 +43,7 @@ test("old rows, reconnects, a daemon downgrade and recovery preserve folder iden
 
 test.each([
   { name: "an unknown recovery value", message: { ...failed, recovery: "later" } },
-  { name: "a null recovery", message: { ...failed, recovery: noValue } },
+  { name: "a null recovery", message: { ...failed, recovery: nullValue() } },
   { name: "an idle retry", message: { ...failed, state: "idle", recovery: "automatic" } },
   { name: "an unsupported state", message: { ...failed, state: "retrying" } },
 ])("the hub ignores $name", ({ message }) => {
