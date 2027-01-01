@@ -28,6 +28,7 @@ import { decodeAttachment, DiscordBotSchema, encodeAttachment, type Attachment, 
 import { CommentDelivery } from "./comments/delivery";
 import { accountReadings, deviceTokens, files, firstRow, folders, machineRefinements, machines, rows, skills, sqlOf, syncedSkills } from "./database";
 import type { Env } from "./env";
+import { decodeFolderRows, folderSnapshotQuery, folderStatusUpdate, folderView } from "./folder-status";
 import { renameMachine } from "./machines";
 import { WorkflowHub } from "./mcp";
 import { FigmaSignIn } from "./oauth/figma";
@@ -68,15 +69,7 @@ const SNAPSHOT_QUERIES = {
     Query.from(deviceTokens),
     Query.groupBy(deviceTokens.machine_key),
   ),
-  folders: Query.select({
-    machine_key: folders.machine_key,
-    path: folders.path,
-    enabled: folders.enabled,
-    state: folders.state,
-    detail: folders.detail,
-    last_activity_at: folders.last_activity_at,
-    last_activity: folders.last_activity,
-  }).pipe(Query.from(folders), Query.orderBy(folders.machine_key), Query.orderBy(folders.path)),
+  folders: folderSnapshotQuery,
   skills: Query.select({ machine_key: skills.machine_key, folder: skills.folder, skill: skills.skill, files: skills.files }).pipe(
     Query.from(skills),
     Query.orderBy(skills.skill),
@@ -116,16 +109,6 @@ const SNAPSHOT_TABLES: ReadonlyArray<SnapshotTable> = [
 ];
 
 const DeviceTokenRowSchema = Schema.Struct({ machine_key: Schema.String, last_seen: Schema.NullOr(Schema.Number) });
-const FolderStateSchema = Schema.Literals(["idle", "attention"]);
-const FolderRowSchema = Schema.Struct({
-  machine_key: Schema.String,
-  path: Schema.String,
-  enabled: Schema.Number,
-  state: FolderStateSchema,
-  detail: Schema.OptionFromNullOr(Schema.String),
-  last_activity_at: Schema.OptionFromNullOr(Schema.Number),
-  last_activity: Schema.OptionFromNullOr(Schema.String),
-});
 const SkillRowSchema = Schema.Struct({
   machine_key: Schema.String,
   folder: Schema.String,
@@ -159,7 +142,7 @@ type SkillRow = typeof SkillRowSchema.Type;
 
 const SNAPSHOT_ROW_DECODERS = {
   device_tokens: Schema.decodeUnknownOption(Schema.Array(DeviceTokenRowSchema)),
-  folders: Schema.decodeUnknownOption(Schema.Array(FolderRowSchema)),
+  folders: decodeFolderRows,
   skills: Schema.decodeUnknownOption(Schema.Array(SkillRowSchema)),
   files: Schema.decodeUnknownOption(Schema.Array(FileRowSchema)),
   machines: Schema.decodeUnknownOption(Schema.Array(MachineRowSchema)),
@@ -207,9 +190,6 @@ const storageKey = (table: SnapshotTable): string => `snapshot:${table}:${SNAPSH
 const ClearDeletedAtSchema = Schema.Struct({ deleted_at: Schema.OptionFromNullOr(Schema.Number) });
 const encodeClearDeletedAt = Schema.encodeSync(ClearDeletedAtSchema);
 
-const NullableDetailSchema = Schema.Struct({ detail: Schema.OptionFromNullOr(Schema.String) });
-const encodeDetail = Schema.encodeSync(NullableDetailSchema);
-
 const ListSkillEntrySchema = Schema.Struct({
   name: Schema.String,
   files: Schema.Number,
@@ -232,13 +212,6 @@ const MachineViewOptionFields = Schema.Struct({
 });
 const encodeMachineViewOptionFields = Schema.encodeSync(MachineViewOptionFields);
 
-const FolderViewNullableSchema = Schema.Struct({
-  detail: Schema.OptionFromNullOr(Schema.String),
-  lastActivityAt: Schema.OptionFromNullOr(Schema.Number),
-  lastActivity: Schema.OptionFromNullOr(Schema.String),
-});
-const encodeFolderViewNullable = Schema.encodeSync(FolderViewNullableSchema);
-
 const MachineIdsFieldSchema = Schema.Struct({
   machineIds: Schema.Record(Schema.String, Schema.OptionFromNullOr(Schema.String)),
 });
@@ -258,13 +231,6 @@ const tableRowsOf = (tableMap: ReadonlyMap<SnapshotTable, ReadonlyArray<unknown>
 const RefreshBodySchema = Schema.Struct({ tables: Schema.Array(Schema.String) });
 const AddSkillBodySchema = Schema.Struct({ skill: Schema.String });
 const FileHashEntrySchema = Schema.Union([Schema.String, Schema.Struct({ path: Schema.String, hash: Schema.String })]);
-const FolderStatusMessageSchema = Schema.Struct({
-  type: Schema.Literal("status"),
-  folder: Schema.String,
-  state: FolderStateSchema,
-  detail: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
-  activity: Schema.OptionFromOptionalKey(Schema.OptionFromNullOr(Schema.String)),
-});
 const SetFolderMessageSchema = Schema.Struct({
   type: Schema.Literal("setFolder"),
   machineKey: Schema.String,
@@ -583,21 +549,9 @@ export class Hub extends DurableObject<Env> {
         await this.broadcast(Option.none());
         return;
       }
-      const maybeStatus = Schema.decodeUnknownOption(FolderStatusMessageSchema)(message);
-      if (Option.isNone(maybeStatus)) return;
-      const status = maybeStatus.value;
-      // A status with no activity keeps the folder's last one and when it was.
-      const folder = Query.and(Query.eq(folders.machine_key, attachment.machineKey), Query.eq(folders.path, status.folder));
-      const detailField = encodeDetail({ detail: Option.flatten(status.detail) });
-      const maybeActivity = Option.flatten(status.activity);
-      await rows(
-        this.env.DB,
-        Option.match(maybeActivity, {
-          onNone: () => Query.update(folders, { state: status.state, ...detailField }).pipe(Query.where(folder)),
-          onSome: (activity) =>
-            Query.update(folders, { state: status.state, ...detailField, last_activity_at: Date.now(), last_activity: activity }).pipe(Query.where(folder)),
-        }),
-      );
+      const maybeUpdate = folderStatusUpdate({ machineKey: attachment.machineKey, message, now: Date.now() });
+      if (Option.isNone(maybeUpdate)) return;
+      await rows(this.env.DB, maybeUpdate.value);
       await this.invalidate(["folders"]);
       await this.broadcast(Option.none());
       return;
@@ -921,10 +875,7 @@ export class Hub extends DurableObject<Env> {
         folders: folderRows
           .filter((row) => row.machine_key === key)
           .map((row) => ({
-            path: row.path,
-            enabled: row.enabled === 1,
-            state: row.state,
-            ...encodeFolderViewNullable({ detail: row.detail, lastActivityAt: row.last_activity_at, lastActivity: row.last_activity }),
+            ...folderView(row),
             skills: folderSkills(
               skillRows.filter((skill) => skill.machine_key === key && skill.folder === row.path),
               syncedList,

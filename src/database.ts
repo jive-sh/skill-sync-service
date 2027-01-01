@@ -46,6 +46,7 @@ const foldersColumns = Table.make("folders", {
   enabled: Column.int().pipe(Column.default(Query.literal(0))),
   detected_at: Column.int(),
   state: Column.text().pipe(Column.default(Query.literal("idle"))),
+  recovery: Column.text().pipe(Column.nullable),
   detail: Column.text().pipe(Column.nullable),
   last_activity_at: Column.int().pipe(Column.nullable),
   last_activity: Column.text().pipe(Column.nullable),

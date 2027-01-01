@@ -150,6 +150,45 @@ afterAll(async () => {
   await GlobalRegistrator.unregister();
 });
 
+test("folder rows distinguish automatic retries, unknown causes, required action and older daemons", () => {
+  const outage = "Not syncing since 2027-01-01 00:43:00 UTC: this computer cannot reach GitHub. Nothing is lost: edits stay on this computer. They sync by themselves once it can reach GitHub again.";
+  const unexpected = "Not syncing since 2027-01-01 00:43:00 UTC. The cause is unknown. This computer will try again automatically.";
+  const signIn = "Not syncing. Sign in to Jive on this computer.";
+  const state = { ...folder([]), state: "attention" };
+  const automatic = { ...state, recovery: "automatic", detail: outage };
+  const states = () => [...document.querySelectorAll("#machines .folder .state")].map((node) => ({
+    text: textOf(node), warning: node.classList.contains("warn"), ok: node.classList.contains("ok"),
+  }));
+  deliver({
+    ...snapshot,
+    machines: snapshot.machines.map((machine) => ({
+      ...machine,
+      folders: machine.online ? [
+        automatic,
+        { ...state, path: "/b", recovery: "manual", detail: signIn },
+        { ...state, path: "/c", detail: outage },
+        { ...state, path: "/d", recovery: "unknown", detail: unexpected },
+        { ...automatic, path: "/e", enabled: false },
+        { ...automatic, path: "/f", detail: nullValue() },
+      ] : [automatic],
+    })),
+  });
+  expect(states()).toEqual([
+    { text: outage, warning: false, ok: false },
+    { text: "needs attention: " + signIn, warning: true, ok: false },
+    { text: "needs attention: " + outage, warning: true, ok: false },
+    { text: unexpected, warning: false, ok: false },
+    { text: "not syncing", warning: false, ok: false },
+    { text: "Not syncing. Retrying automatically.", warning: false, ok: false },
+    { text: "daemon offline", warning: false, ok: false },
+  ]);
+  deliver(snapshot);
+  expect(states()).toEqual([
+    { text: "in sync", warning: false, ok: true },
+    { text: "daemon offline", warning: false, ok: false },
+  ]);
+});
+
 test("the Skills & computers tab names each computer by its ID, or No ID, and never by its key", async () => {
   deliver(snapshot);
   await settle();
