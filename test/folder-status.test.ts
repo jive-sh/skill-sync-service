@@ -4,12 +4,10 @@ import { rows } from "../src/database";
 import { decodeFolderRows, folderSnapshotQuery, folderStatusUpdate, folderView } from "../src/folder-status";
 import { d1, migratedDatabase } from "./d1";
 
-const emptyDetails = Schema.encodeSync(Schema.Struct({
-  detail: Schema.OptionFromNullOr(Schema.String),
-  lastActivity: Schema.OptionFromNullOr(Schema.String),
-  lastActivityAt: Schema.OptionFromNullOr(Schema.Number),
-}))({ detail: Option.none(), lastActivity: Option.none(), lastActivityAt: Option.none() });
-const invalidRecovery = Schema.encodeSync(Schema.Struct({ recovery: Schema.OptionFromNullOr(Schema.String) }))({ recovery: Option.none() });
+const NullField = Schema.OptionFromNullOr(Schema.Never);
+const IdleFields = Schema.Struct({ detail: NullField, lastActivity: NullField, lastActivityAt: NullField });
+const emptyDetails = Schema.encodeSync(IdleFields)({ detail: Option.none(), lastActivity: Option.none(), lastActivityAt: Option.none() });
+const invalidRecovery = Schema.encodeSync(Schema.Struct({ recovery: NullField }))({ recovery: Option.none() });
 const failed = { type: "status", folder: "/skills", state: "attention", detail: "Not syncing" };
 
 test("old rows, reconnects, a daemon downgrade and recovery preserve folder identity and last activity", async () => {
