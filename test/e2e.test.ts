@@ -483,8 +483,8 @@ function startService(input: { readonly devToken: string; readonly skillsReposit
     port: 0,
     async fetch(request, server) {
       if (request.method === "GET" && new URL(request.url).pathname === "/skills-repository") {
-        const key = request.headers.get(MACHINE_KEY_HEADER);
-        if (key !== null && refuseNextRepositoryRead.delete(key)) return new Response("Unavailable", { status: 503 });
+        const key = Option.fromNullOr(request.headers.get(MACHINE_KEY_HEADER));
+        if (Option.isSome(key) && refuseNextRepositoryRead.delete(key.value)) return new Response("Unavailable", { status: 503 });
       }
       const response = await worker.fetch(request, env);
       const maybeServerSocket = Option.fromUndefinedOr(upgradedSockets.get(response));
@@ -651,7 +651,7 @@ function preparePublishedBinaries(binDir: string): { readonly version: string; r
 }
 
 function prepareCandidateBinaries(binDir: string) {
-  const source = join(Schema.decodeUnknownSync(Schema.NonEmptyString)(process.env["RUNNER_TEMP"]), "skill-sync");
+  const source = join(Option.getOrThrow(Option.fromUndefinedOr(process.env["RUNNER_TEMP"])), "skill-sync");
   const manifest = Schema.fromJsonString(Schema.Struct({ name: Schema.Literal("@jive-sh/skill-sync"), version: Schema.NonEmptyString }));
   const { version } = Schema.decodeUnknownSync(manifest)(readFileSync(join(source, "package.json"), "utf8"));
   return installBinaries({ binDir, sourceBinary: join(source, "dist", "linux-x64", "multi-call-binary"), version });
@@ -1194,9 +1194,9 @@ async function syncMachines(source: "published" | "candidate") {
       });
       // A later retry could re-report a conflict that disappeared during backoff. Check every intervening snapshot.
       for (const snapshot of dashboard.snapshots.slice(beforeOutage)) {
-        const machine = snapshot.machines.find((item) => item.key === daemonA.machine.key);
-        const conflict = machine?.folders.find((item) => item.path === daemonA.skillsFolder);
-        expect(conflict).toMatchObject({ enabled: true, state: "attention", recovery: Option.some("manual") });
+        const machine = Option.getOrThrow(Option.fromUndefinedOr(snapshot.machines.find((item) => item.key === daemonA.machine.key)));
+        const conflict = Option.fromUndefinedOr(machine.folders.find((item) => item.path === daemonA.skillsFolder));
+        expect(Option.getOrThrow(conflict)).toMatchObject({ enabled: true, state: "attention", recovery: Option.some("manual") });
       }
       expect(readFileSync(join(skillFileA, "notes.md"), "utf8")).toBe("keep local");
       rmSync(skillFileA, { recursive: true });
