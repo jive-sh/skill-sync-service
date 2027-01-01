@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 import { rows } from "../src/database";
 import { decodeFolderRows, folderSnapshotQuery, folderStatusUpdate, folderView } from "../src/folder-status";
 import { d1, migratedDatabase } from "./d1";
 
-const nullValue = (): unknown => JSON.parse("null");
+const emptyDetails = Schema.encodeSync(Schema.Struct({
+  detail: Schema.OptionFromNullOr(Schema.String),
+  lastActivity: Schema.OptionFromNullOr(Schema.String),
+  lastActivityAt: Schema.OptionFromNullOr(Schema.Number),
+}))({ detail: Option.none(), lastActivity: Option.none(), lastActivityAt: Option.none() });
+const invalidRecovery = Schema.encodeSync(Schema.Struct({ recovery: Schema.OptionFromNullOr(Schema.String) }))({ recovery: Option.none() });
 const failed = { type: "status", folder: "/skills", state: "attention", detail: "Not syncing" };
 
 test("old rows, reconnects, a daemon downgrade and recovery preserve folder identity and last activity", async () => {
@@ -25,7 +30,7 @@ test("old rows, reconnects, a daemon downgrade and recovery preserve folder iden
     await rows(binding, update);
     return await read();
   };
-  const idle = { path: "/skills", enabled: true, state: "idle", detail: nullValue(), lastActivity: nullValue(), lastActivityAt: nullValue() } as const;
+  const idle = { path: "/skills", enabled: true, state: "idle", ...emptyDetails } as const;
   const legacy = { ...idle, state: "attention", detail: failed.detail } as const;
   expect(await read()).toEqual([legacy, idle]);
   const activity = { lastActivity: "pulled 1 file", lastActivityAt: 10 };
@@ -43,7 +48,7 @@ test("old rows, reconnects, a daemon downgrade and recovery preserve folder iden
 
 test.each([
   { name: "an unknown recovery value", message: { ...failed, recovery: "later" } },
-  { name: "a null recovery", message: { ...failed, recovery: nullValue() } },
+  { name: "a null recovery", message: { ...failed, ...invalidRecovery } },
   { name: "an idle retry", message: { ...failed, state: "idle", recovery: "automatic" } },
   { name: "an unsupported state", message: { ...failed, state: "retrying" } },
 ])("the hub ignores $name", ({ message }) => {
