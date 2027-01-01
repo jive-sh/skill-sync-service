@@ -483,8 +483,8 @@ function startService(input: { readonly devToken: string; readonly skillsReposit
     port: 0,
     async fetch(request, server) {
       if (request.method === "GET" && new URL(request.url).pathname === "/skills-repository") {
-        const key = Option.fromNullOr(request.headers.get(MACHINE_KEY_HEADER));
-        if (Option.isSome(key) && refuseNextRepositoryRead.delete(key.value)) return new Response("Unavailable", { status: 503 });
+        const maybeKey = Option.fromNullOr(request.headers.get(MACHINE_KEY_HEADER));
+        if (Option.isSome(maybeKey) && refuseNextRepositoryRead.delete(maybeKey.value)) return new Response("Unavailable", { status: 503 });
       }
       const response = await worker.fetch(request, env);
       const maybeServerSocket = Option.fromUndefinedOr(upgradedSockets.get(response));
@@ -1195,8 +1195,8 @@ async function syncMachines(source: "published" | "candidate") {
       // A later retry could re-report a conflict that disappeared during backoff. Check every intervening snapshot.
       for (const snapshot of dashboard.snapshots.slice(beforeOutage)) {
         const machine = Option.getOrThrow(Option.fromUndefinedOr(snapshot.machines.find((item) => item.key === daemonA.machine.key)));
-        const conflict = Option.fromUndefinedOr(machine.folders.find((item) => item.path === daemonA.skillsFolder));
-        expect(Option.getOrThrow(conflict)).toMatchObject({ enabled: true, state: "attention", recovery: Option.some("manual") });
+        const maybeConflict = Option.fromUndefinedOr(machine.folders.find((item) => item.path === daemonA.skillsFolder));
+        expect(Option.getOrThrow(maybeConflict)).toMatchObject({ enabled: true, state: "attention", recovery: Option.some("manual") });
       }
       expect(readFileSync(join(skillFileA, "notes.md"), "utf8")).toBe("keep local");
       rmSync(skillFileA, { recursive: true });
