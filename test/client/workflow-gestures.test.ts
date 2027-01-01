@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
-import { Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import { workflowDiagram } from "../../src/client/workflow-diagram";
 import { dashboardPage } from "../../src/pages";
 import type { WorkflowGraph } from "../../src/workflow-graphs";
 import { activity, groupedActivity, modelGroups, modelReadings } from "./activity-fixture";
+import { checkDashboard } from "./check-dashboard";
 
 setDefaultTimeout(30_000);
 
@@ -203,6 +204,56 @@ async function serveDashboard(page: Page, version: Report, errors: string[], cat
     return route.abort();
   });
 }
+
+test("one dashboard session opens all four tabs without sending a command", async () => {
+  const page = await Option.getOrThrow(maybeBrowser).newPage();
+  const errors: string[] = [];
+  try {
+    page.setDefaultTimeout(8_000);
+    await serveDashboard(page, "grouped", errors);
+    await page.goto("https://skill-sync.test/");
+    await Effect.runPromise(checkDashboard(page));
+    expect(errors).toEqual([]);
+  } finally {
+    await page.close();
+  }
+});
+
+test("a broken lazy module fails the check without printing its exception", async () => {
+  const page = await Option.getOrThrow(maybeBrowser).newPage();
+  const errors: string[] = [];
+  try {
+    page.setDefaultTimeout(5_000);
+    await serveDashboard(page, "grouped", errors);
+    await page.route("**/workflows.js?*", (route) => route.fulfill({ contentType: "text/javascript", body: 'throw new Error("private details")' }));
+    await page.goto("https://skill-sync.test/");
+    expect(await Effect.runPromise(Effect.flip(checkDashboard(page)))).toBe("Dashboard failed to render Workflows.");
+    expect(await page.locator("#workflows > .warn").isVisible()).toBeTrue();
+    expect(errors).toEqual([]);
+  } finally {
+    await page.close();
+  }
+});
+
+test("a script exception fails the check even when the account list renders", async () => {
+  const page = await Option.getOrThrow(maybeBrowser).newPage();
+  const errors: string[] = [];
+  try {
+    page.setDefaultTimeout(5_000);
+    await serveDashboard(page, "grouped", errors);
+    await page.goto("https://skill-sync.test/");
+    await page.evaluate(() => {
+      document.addEventListener("click", () => {
+        throw new Error("private details");
+      });
+    });
+    expect(await Effect.runPromise(Effect.flip(checkDashboard(page)))).toBe("Dashboard script failed on Accounts.");
+    expect(await page.locator("#accounts > .empty").isVisible()).toBeTrue();
+    expect(errors).toEqual([]);
+  } finally {
+    await page.close();
+  }
+});
 
 // Keep every drag inside the canvas, including when the graph is entirely outside it.
 async function drag({ canvas, dx, dy }: { readonly canvas: Locator; readonly dx: number; readonly dy: number }) {
