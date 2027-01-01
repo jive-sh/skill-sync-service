@@ -388,15 +388,29 @@ function makeR2Bucket(): R2Bucket {
   };
 }
 
+type FileRoutes = "available" | "retired";
+
+interface RetiredRequest {
+  readonly machineKey: string;
+  readonly route: string;
+  readonly status: number;
+}
+
 interface RunningService {
   readonly endpoint: string;
   readonly db: Database;
   readonly refuseNextRepositoryRead: Set<string>;
+  readonly retiredRequests: ReadonlyArray<RetiredRequest>;
   readonly devToken: string;
   readonly stop: () => Promise<void>;
 }
 
-function startService(input: { readonly devToken: string; readonly skillsRepository: string; readonly skillsRepositoryOrganization: string }): RunningService {
+function startService(input: {
+  readonly devToken: string;
+  readonly skillsRepository: string;
+  readonly skillsRepositoryOrganization: string;
+  readonly fileRoutes: FileRoutes;
+}): RunningService {
   const db = migratedDatabase();
   const hubSqlDb = new Database(":memory:");
   const activeSockets = new Map<WebSocket, ReadonlySet<string>>();
@@ -478,11 +492,27 @@ function startService(input: { readonly devToken: string; readonly skillsReposit
   };
 
   const refuseNextRepositoryRead = new Set<string>();
+  const retiredRequests: RetiredRequest[] = [];
   const bunServer = Bun.serve<WsBridgeData>({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request, server) {
-      if (request.method === "GET" && new URL(request.url).pathname === "/skills-repository") {
+      const url = new URL(request.url);
+      const { pathname } = url;
+      const fileRoute = pathname === "/files" || pathname === "/skills" || pathname.startsWith("/skills/") || pathname.startsWith("/content/");
+      if (input.fileRoutes === "retired" && fileRoute) {
+        // Authenticate through the Worker, but never forward a legacy write to its file handlers.
+        const isListing = request.method === "GET" && pathname === "/files";
+        const listing = isListing ? request : new Request(new URL("/files?since=0", url).href, { headers: request.headers });
+        const response = await worker.fetch(listing, env);
+        if (response.status !== 200) return response;
+        const machineKey = Option.getOrThrow(Option.fromNullOr(request.headers.get(MACHINE_KEY_HEADER)));
+        const error = `skill files sync through the GitHub repository ${input.skillsRepository}, not this service: run \`skill-sync upgrade\``;
+        const retired = Response.json({ error }, { status: 410 });
+        retiredRequests.push({ machineKey, route: `${request.method} ${pathname}${url.search}`, status: retired.status });
+        return retired;
+      }
+      if (request.method === "GET" && pathname === "/skills-repository") {
         const maybeKey = Option.fromNullOr(request.headers.get(MACHINE_KEY_HEADER));
         if (Option.isSome(maybeKey) && refuseNextRepositoryRead.delete(maybeKey.value)) return new Response("Unavailable", { status: 503 });
       }
@@ -521,6 +551,7 @@ function startService(input: { readonly devToken: string; readonly skillsReposit
     endpoint,
     db,
     refuseNextRepositoryRead,
+    retiredRequests,
     devToken: input.devToken,
     stop: async () => {
       for (const ws of [...activeSockets.keys()]) {
@@ -1008,18 +1039,22 @@ async function connectDashboard(endpoint: string, cookie: string): Promise<Dashb
 }
 
 test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across two machines via the repository, rename, and log out", async () => {
-  await syncMachines("published");
+  await syncMachines({ source: "published", fileRoutes: "available" });
 }, 60_000);
 
 test("candidate daemons report automatic recovery and preserve a manual conflict during a service outage", async () => {
-  await syncMachines("candidate");
+  await syncMachines({ source: "candidate", fileRoutes: "available" });
 }, 120_000);
 
-async function syncMachines(source: "published" | "candidate") {
+test("both candidate daemons receive 410 on their first file listing and sync through Git in both directions", async () => {
+  await syncMachines({ source: "candidate", fileRoutes: "retired" });
+}, 120_000);
+
+async function syncMachines({ source, fileRoutes }: { readonly source: "published" | "candidate"; readonly fileRoutes: FileRoutes }) {
   const root = mkdtempSync(join(tmpdir(), "ss-e2e-"));
   const organization = "test-org";
   const repository = `${organization}/skills`;
-  const service = startService({ devToken: "devtok", skillsRepository: repository, skillsRepositoryOrganization: organization });
+  const service = startService({ devToken: "devtok", skillsRepository: repository, skillsRepositoryOrganization: organization, fileRoutes });
   // The hub also looks up the latest release on npm. Its availability must not affect these snapshots.
   const originalFetch = globalThis.fetch;
   globalThis.fetch = new Proxy(originalFetch, {
@@ -1116,6 +1151,19 @@ async function syncMachines(source: "published" | "candidate") {
       label: "both folders enabled on dashboard",
       timeoutMs: 10_000,
     });
+
+    if (fileRoutes === "retired") {
+      expect((await fetch(`${service.endpoint}/files?since=0`)).status).toBe(401);
+      await waitFor({
+        check: () => (service.retiredRequests.length >= 2 ? Option.some(true) : Option.none()),
+        label: () => `both daemons attempt their final service sync\nA logs:\n${daemonA.logs()}\nB logs:\n${daemonB.logs()}`,
+        timeoutMs: 15_000,
+      });
+      for (const machineKey of [daemonA.machine.key, daemonB.machine.key]) {
+        const requests = service.retiredRequests.filter((item) => item.machineKey === machineKey);
+        expect(requests).toEqual([{ machineKey, route: "GET /files?since=0", status: 410 }]);
+      }
+    }
 
     // Author a skill on machine A and add it via the matching CLI.
     const t0 = Date.now() - 60_000;
@@ -1269,6 +1317,7 @@ async function syncMachines(source: "published" | "candidate") {
       label: "machine B offline after logout",
       timeoutMs: 10_000,
     });
+    if (fileRoutes === "retired") expect(service.retiredRequests).toHaveLength(2);
   } finally {
     globalThis.fetch = originalFetch;
     if (Option.isSome(maybeDashboard)) maybeDashboard.value.close();
@@ -1282,7 +1331,12 @@ async function syncMachines(source: "published" | "candidate") {
 test("enforces machine-bound tokens, CAS skills-repository heads, Discord bot validation, and Slack logout revocation end-to-end", async () => {
   const organization = "test-org";
   const repository = `${organization}/skills`;
-  const service = startService({ devToken: "devtok", skillsRepository: repository, skillsRepositoryOrganization: organization });
+  const service = startService({
+    devToken: "devtok",
+    skillsRepository: repository,
+    skillsRepositoryOrganization: organization,
+    fileRoutes: "available",
+  });
   const socketsToClose: WebSocket[] = [];
 
   try {
