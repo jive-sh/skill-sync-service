@@ -153,7 +153,7 @@ export class DiscordGateway {
     ws.addEventListener("error", close);
     ws.addEventListener("close", (e) => {
       clearTimeout(timer);
-      void pending.then(async () => {
+      pending = pending.then(async () => {
         if (Option.isNone(this.maybeSocket) || this.maybeSocket.value !== ws) return;
         this.maybeSocket = Option.none();
         const delay = [4004, 4010, 4011, 4012, 4013, 4014].includes(e.code) ? 300000 : 5000;
