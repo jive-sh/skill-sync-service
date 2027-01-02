@@ -545,8 +545,7 @@ const inspect = (hub: WorkflowHub, name = "Watch") =>
 
 test("the 64 KiB limit counts the entire UTF-8 catalogue and an oversized replacement clears activity", async () => {
   const { a, hub } = await setup();
-  const get = () =>
-    hub.dashboard(new Request(host + "/dashboard/workflows?machine=" + machine, { headers: { cookie: "skill_sync_session=opaque" } }));
+  const get = () => hub.dashboard(new Request(host + "/dashboard/workflows?machine=" + machine, { headers: { cookie: "skill_sync_session=opaque" } }));
   const withDescription = (description: string) => ({ ...report, graphs: [{ name: "Watch", description, steps: [], edges: [] }] });
   const remaining = 64 * 1024 - new TextEncoder().encode(JSON.stringify(withDescription("é"))).length;
   const description = "é" + "a".repeat(remaining);

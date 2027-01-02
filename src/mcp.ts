@@ -70,10 +70,7 @@ const StoredCatalog = Schema.fromJsonString(
   Schema.OptionFromNullOr(
     Schema.Union([
       WorkflowGraphs,
-      Schema.StructWithRest(
-        Schema.Struct({ graphs: WorkflowGraphs, workflowActivity: Schema.Literal(true) }),
-        [Schema.Record(Schema.String, Schema.Unknown)],
-      ),
+      Schema.StructWithRest(Schema.Struct({ graphs: WorkflowGraphs, workflowActivity: Schema.Literal(true) }), [Schema.Record(Schema.String, Schema.Unknown)]),
     ]),
   ),
 );

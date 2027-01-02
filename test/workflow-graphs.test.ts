@@ -3,12 +3,13 @@ import { Option, Schema } from "effect";
 import { decodeWorkflowGraphs, WorkflowGraphs } from "../src/workflow-graphs";
 
 const nullWorkflow = Schema.encodeSync(Schema.Struct({ workflow: Schema.OptionFromNullOr(Schema.Never) }))({ workflow: Option.none() });
-const step = { name: "Read", description: "", kind: "code", ...nullWorkflow };
+type Step = (typeof WorkflowGraphs.Encoded)[number]["steps"][number];
+const step: Step = { name: "Read", description: "", kind: "code", ...nullWorkflow };
 const edge = { from: "run starts", to: step.name, when: "" };
 const graph = { name: "Inbox", description: "", steps: [step], edges: [edge] };
 
 test("graph declarations round-trip null and named workflows, retries and failure paths", () => {
-  const review = { name: "Review", description: "Check the message", kind: "agentic", workflow: "Triage" };
+  const review: Step = { name: "Review", description: "Check the message", kind: "agentic", workflow: "Triage" };
   const input = [
     {
       ...graph,
