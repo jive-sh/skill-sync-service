@@ -12,6 +12,7 @@ import { reconcile } from "../src/comments/reconcile";
 import { MAX_WEBHOOK_BYTES, webhook } from "../src/comments/webhooks";
 import type { Env } from "../src/env";
 import type { Hub } from "../src/hub";
+import { requestJson } from "../src/http";
 import { FigmaSignIn } from "../src/oauth/figma";
 import { sha256Hex } from "../src/util";
 import { storageSql } from "./d1";
@@ -26,6 +27,101 @@ function makeFetch(handler: (url: string, init: RequestInit) => Promise<Response
     { preconnect: fetch.preconnect },
   );
 }
+
+test("provider requests keep the form, authorization and redirect policy without sending tracing headers", async () => {
+  const asked: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+  const transport = makeFetch(async (url, init) => {
+    asked.push({ url, init });
+    return Response.json({ limited: true }, { status: 429, headers: { "retry-after": "7" } });
+  });
+  const target = "https://example.test/provider?path=a%2Fb";
+  const form = new URLSearchParams({ code: "a+b & c" });
+  const response = await requestJson(
+    target,
+    {
+      method: "POST",
+      redirect: "error",
+      headers: { authorization: "Basic fixture", "content-type": "application/x-www-form-urlencoded" },
+      body: form,
+      signal: AbortSignal.timeout(8000),
+      readErrorBody: true,
+    },
+    transport,
+  );
+  expect(asked).toHaveLength(1);
+  const { url, init } = Option.getOrThrow(Option.fromUndefinedOr(asked[0]));
+  expect(url).toBe(target);
+  expect(Option.fromUndefinedOr(init.method)).toEqual(Option.some("POST"));
+  expect(Option.fromUndefinedOr(init.redirect)).toEqual(Option.some("error"));
+  const headers = new Request(url, { headers: Option.getOrThrow(Option.fromUndefinedOr(init.headers)) }).headers;
+  expect(Object.fromEntries(headers)).toEqual({ authorization: "Basic fixture", "content-type": "application/x-www-form-urlencoded" });
+  expect(String(Option.getOrThrow(Option.fromNullishOr(init.body)))).toBe("code=a%2Bb+%26+c");
+  expect(response.status).toBe(429);
+  expect(Option.fromNullOr(response.headers.get("retry-after"))).toEqual(Option.some("7"));
+  expect(response.maybeBody).toEqual(Option.some({ limited: true }));
+});
+
+test("a deadline aborts an in-progress JSON body and preserves the received status", async () => {
+  const deadline = new AbortController();
+  const reading = Promise.withResolvers<AbortSignal>();
+  const transport = makeFetch(async (_, init) => {
+    const signal = Option.getOrThrow(Option.fromNullishOr(init.signal));
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          signal.addEventListener("abort", () => controller.error(new Error("cancelled")), { once: true });
+          reading.resolve(signal);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return new Response(body, { status: 202 });
+  });
+  const pending = requestJson("https://example.test/slow", { redirect: "follow", signal: deadline.signal }, transport);
+  const signal = await reading.promise;
+  expect(signal.aborted).toBeFalse();
+  deadline.abort();
+  const response = await pending;
+  expect(signal.aborted).toBeTrue();
+  expect(response.status).toBe(202);
+  expect(Option.isNone(response.maybeBody)).toBeTrue();
+});
+
+test("a public GET follows redirects and rejects an empty or malformed body without losing a valid JSON false", async () => {
+  for (const body of ["", "broken", "false"]) {
+    const transport = makeFetch(async (_, init) => {
+      expect(Option.fromUndefinedOr(init.method)).toEqual(Option.some("GET"));
+      expect(Option.fromUndefinedOr(init.redirect)).toEqual(Option.some("follow"));
+      return new Response(body);
+    });
+    const reply = await requestJson("https://example.test/public", { redirect: "follow", signal: AbortSignal.timeout(3000) }, transport);
+    expect(reply.maybeBody).toEqual(body === "false" ? Option.some(false) : Option.none());
+  }
+});
+
+test("failed channel lookups preserve retry headers without reading an error body", async () => {
+  let read = false;
+  const transport = makeFetch(async () => {
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          read = true;
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return new Response(body, { status: 429, headers: { "retry-after": "15" } });
+  });
+  const response = await requestJson(
+    "https://example.test/channel",
+    { method: "GET", redirect: "error", headers: { authorization: "Bot fixture" }, signal: AbortSignal.timeout(5000) },
+    transport,
+  );
+  expect(response.status).toBe(429);
+  expect(Option.fromNullOr(response.headers.get("retry-after"))).toEqual(Option.some("15"));
+  expect(read).toBeFalse();
+});
 
 function toBinding(value: unknown): SQLQueryBindings {
   if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return value;

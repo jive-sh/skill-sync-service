@@ -1,4 +1,5 @@
 import { Option, Schema } from "effect";
+import { liveTransport, requestJson, type Transport } from "../http";
 import { creation, type Provider, type Publish } from "./events";
 
 type Discord = Provider<"discord">;
@@ -53,7 +54,7 @@ export class DiscordGateway {
     private readonly storage: DurableObjectStorage,
     private readonly publish: Publish,
     private readonly open: (url: string) => WebSocket = (url) => new WebSocket(url),
-    private readonly request: typeof fetch = fetch,
+    private readonly transport: Transport = liveTransport,
   ) {}
 
   async connect(): Promise<void> {
@@ -209,11 +210,16 @@ export class DiscordGateway {
       const maybeThread = Option.fromUndefinedOr(this.threads.get(e.channel_id));
       let thread: typeof Channel.Type;
       if (Option.isNone(maybeThread)) {
-        const response = await this.request("https://discord.com/api/v10/channels/" + e.channel_id, {
-          headers: { authorization: "Bot " + bot.botToken },
-          redirect: "error",
-          signal: AbortSignal.timeout(5000),
-        });
+        const response = await requestJson(
+          "https://discord.com/api/v10/channels/" + e.channel_id,
+          {
+            method: "GET",
+            headers: { authorization: "Bot " + bot.botToken },
+            redirect: "error",
+            signal: AbortSignal.timeout(5000),
+          },
+          this.transport,
+        );
         if (response.status === 403 || response.status === 404) return;
         // A failed lookup is not proof that a channel is unwatched. Abort this stream before saving
         // its sequence. RESUME then requests this dispatch again from the last durable checkpoint.
@@ -222,7 +228,7 @@ export class DiscordGateway {
           if (response.status === 429 && Number.isFinite(delay) && delay > 0) this.retry = Date.now() + delay * 1000;
           throw new Error("Discord channel lookup unavailable");
         }
-        thread = Schema.decodeUnknownSync(Channel)(await response.json());
+        thread = Schema.decodeUnknownSync(Channel)(Option.getOrThrow(response.maybeBody));
         this.threads.set(thread.id, thread);
       } else {
         thread = maybeThread.value;

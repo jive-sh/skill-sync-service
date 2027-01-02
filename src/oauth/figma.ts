@@ -1,5 +1,6 @@
 import { Option, Predicate, Schema } from "effect";
 import { decodeAttachment, type DaemonAttachment } from "../attachment";
+import { liveTransport, requestJson, type Transport } from "../http";
 import { figmaAppOf, type Env } from "../env";
 import { figmaPage } from "../pages";
 import { json } from "../util";
@@ -67,7 +68,7 @@ export class FigmaSignIn {
   constructor(
     private readonly ctx: { getWebSockets(tag: string): ReadonlyArray<Socket> },
     private readonly env: Env,
-    private readonly send: typeof fetch = fetch,
+    private readonly transport: Transport = liveTransport,
     private readonly timeout = ANSWER_MS,
   ) {}
 
@@ -82,7 +83,7 @@ export class FigmaSignIn {
 
   /** Handles a daemon's `figmaSignInResult`; true for that message, whatever it held. */
   receive(device: DaemonAttachment, message: unknown): boolean {
-    if (!Predicate.isObject(message) || !("type" in message) || message.type !== "figmaSignInResult") return false;
+    if (!Predicate.isObject(message) || !("type" in message) || message["type"] !== "figmaSignInResult") return false;
     const maybeResult = Schema.decodeUnknownOption(SignInResultSchema)(message);
     if (Option.isNone(maybeResult)) return true;
     const maybeWaiting = Option.fromUndefinedOr(this.waiting.get(maybeResult.value.state));
@@ -225,14 +226,19 @@ export class FigmaSignIn {
           })
         : new URLSearchParams({ refresh_token: body.refreshToken });
     const basic = btoa(`${maybeApp.value.clientId}:${maybeApp.value.clientSecret}`);
-    const answer = await this.send(body.grantType === "authorization_code" ? TOKEN_URL : REFRESH_URL, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      headers: { authorization: `Basic ${basic}`, "content-type": "application/x-www-form-urlencoded" },
-      body: form,
-    }).then(
-      async (response) => ({ answered: true as const, status: response.status, body: await response.json().catch(() => ({})) }),
+    const answer = await requestJson(
+      body.grantType === "authorization_code" ? TOKEN_URL : REFRESH_URL,
+      {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        headers: { authorization: `Basic ${basic}`, "content-type": "application/x-www-form-urlencoded" },
+        body: form,
+        readErrorBody: true,
+      },
+      this.transport,
+    ).then(
+      (response) => ({ answered: true as const, status: response.status, body: Option.getOrElse(response.maybeBody, () => ({})) }),
       () => ({ answered: false as const, reason: "Figma could not be reached within 8 seconds" }),
     );
     return new Response(JSON.stringify(answer), { headers: { "content-type": "application/json", "cache-control": "no-store" } });

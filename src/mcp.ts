@@ -81,16 +81,16 @@ export class WorkflowHub {
 
   receive(device: Device, message: unknown): boolean {
     if (!Predicate.isObject(message) || !("type" in message)) return false;
-    if (message.type === "workflowCatalog") {
+    if (message["type"] === "workflowCatalog") {
       const withinSize = bytes.encode(JSON.stringify(message)).length <= maxSize;
-      const parsed = withinSize && "workflows" in message ? catalog.safeParse(message.workflows) : { success: false as const };
+      const parsed = withinSize && "workflows" in message ? catalog.safeParse(message["workflows"]) : { success: false as const };
       const entries: Entry[] = parsed.success ? parsed.data : [];
-      const diagrams = parsed.success && "graphs" in message ? workflowGraphs.safeParse(message.graphs) : { success: false as const };
+      const diagrams = parsed.success && "graphs" in message ? workflowGraphs.safeParse(message["graphs"]) : { success: false as const };
       // Even an older or invalid report replaces the last one. Never show obsolete steps after a reload.
       const serializedGraphs = !diagrams.success
         ? encodeStoredGraphsNull()
         : JSON.stringify(
-            "workflowActivity" in message && message.workflowActivity === true ? { graphs: diagrams.data, workflowActivity: true } : diagrams.data,
+            "workflowActivity" in message && message["workflowActivity"] === true ? { graphs: diagrams.data, workflowActivity: true } : diagrams.data,
           );
       storageRows(
         this.ctx.storage.sql,
@@ -107,9 +107,9 @@ export class WorkflowHub {
       );
       return true;
     }
-    const activity = message.type === "workflowActivity" || message.type === "workflowActivityUnavailable";
-    if ((!activity && message.type !== "workflowResult") || !("id" in message) || typeof message.id !== "string") return false;
-    const maybeWaiting = Option.fromUndefinedOr(this.pending.get(message.id));
+    const activity = message["type"] === "workflowActivity" || message["type"] === "workflowActivityUnavailable";
+    if ((!activity && message["type"] !== "workflowResult") || !("id" in message) || typeof message["id"] !== "string") return false;
+    const maybeWaiting = Option.fromUndefinedOr(this.pending.get(message["id"]));
     if (Option.isNone(maybeWaiting)) return true;
     const waiting = maybeWaiting.value;
     if (waiting.connection !== device.connection || activity !== Option.isSome(waiting.maybeActivity)) return true;
@@ -119,16 +119,16 @@ export class WorkflowHub {
     }
     if (activity) {
       const maybeReply =
-        message.type === "workflowActivity" && "workflow" in message && "runtime" in message
-          ? decodeActivity({ workflow: message.workflow, runtime: message.runtime })
+        message["type"] === "workflowActivity" && "workflow" in message && "runtime" in message
+          ? decodeActivity({ workflow: message["workflow"], runtime: message["runtime"] })
           : Option.none();
       waiting.finish(
         Option.isSome(maybeReply) && Option.contains(waiting.maybeActivity, maybeReply.value.workflow.id) ? success(maybeReply.value) : failed(unavailable),
       );
       return true;
     }
-    if ("ok" in message && message.ok === true && "value" in message) waiting.finish(success(message.value));
-    else waiting.finish(failed("error" in message && typeof message.error === "string" ? message.error : interrupted));
+    if ("ok" in message && message["ok"] === true && "value" in message) waiting.finish(success(message["value"]));
+    else waiting.finish(failed("error" in message && typeof message["error"] === "string" ? message["error"] : interrupted));
     return true;
   }
 

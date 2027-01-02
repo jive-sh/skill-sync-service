@@ -1,4 +1,5 @@
 import { Option, Schema } from "effect";
+import { liveTransport, requestJson, type Transport } from "../http";
 import { randomToken } from "../session";
 import { sha256Hex } from "../util";
 import { creation, scope, type Provider, type Publish } from "./events";
@@ -24,21 +25,27 @@ export class DriveComments {
   constructor(
     private readonly storage: DurableObjectStorage,
     private readonly publish: Publish,
-    private readonly request: typeof fetch = fetch,
+    private readonly transport: Transport = liveTransport,
   ) {}
 
   private async authorization(r: Drive): Promise<string> {
     const key = scope(r);
     const maybeOld = Option.fromUndefinedOr(this.access.get(key));
     if (Option.isSome(maybeOld) && maybeOld.value.expires > Date.now() + 60000) return "Bearer " + maybeOld.value.token;
-    const response = await this.request("https://oauth2.googleapis.com/token", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      body: new URLSearchParams({ grant_type: "refresh_token", client_id: r.clientId, client_secret: r.clientSecret, refresh_token: r.refreshToken }),
-    });
+    const response = await requestJson(
+      "https://oauth2.googleapis.com/token",
+      {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        headers: {},
+        body: new URLSearchParams({ grant_type: "refresh_token", client_id: r.clientId, client_secret: r.clientSecret, refresh_token: r.refreshToken }),
+        readErrorBody: false,
+      },
+      this.transport,
+    );
     if (!response.ok) throw new Error("Drive authorization unavailable");
-    const access = Schema.decodeUnknownSync(Access)(await response.json());
+    const access = Schema.decodeUnknownSync(Access)(Option.getOrThrow(response.maybeBody));
     this.access.set(key, { expires: Date.now() + access.expires_in * 1000, token: access.access_token });
     return "Bearer " + access.access_token;
   }
@@ -52,21 +59,26 @@ export class DriveComments {
     const tokenHash = await sha256Hex(token);
     // Drive can send the initial sync before the watch call returns its resource ID.
     await this.storage.put("registering:" + scope(r), { id: channel, tokenHash });
-    const response = await this.request("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(r.resource) + "/watch?supportsAllDrives=true", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      headers: { authorization: await this.authorization(r), "content-type": "application/json" },
-      body: JSON.stringify({
-        id: channel,
-        type: "web_hook",
-        token,
-        address: "https://skill-sync.jive.sh/comments/" + r.id,
-        expiration: String(Date.now() + 86400000),
-      }),
-    });
+    const response = await requestJson(
+      "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(r.resource) + "/watch?supportsAllDrives=true",
+      {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        headers: { authorization: await this.authorization(r), "content-type": "application/json" },
+        body: JSON.stringify({
+          id: channel,
+          type: "web_hook",
+          token,
+          address: "https://skill-sync.jive.sh/comments/" + r.id,
+          expiration: String(Date.now() + 86400000),
+        }),
+        readErrorBody: false,
+      },
+      this.transport,
+    );
     if (!response.ok) throw new Error("Drive watch unavailable");
-    const info = Schema.decodeUnknownSync(Channel)(await response.json());
+    const info = Schema.decodeUnknownSync(Channel)(Option.getOrThrow(response.maybeBody));
     if (info.id !== channel || !(Number(info.expiration) > Date.now())) throw new Error("Invalid Drive channel");
     await this.storage.put(key, { id: channel, resource: info.resourceId, tokenHash, expires: Number(info.expiration) } satisfies Watch);
     await this.storage.delete("registering:" + scope(r));
@@ -130,13 +142,18 @@ export class DriveComments {
     const authorization = await this.authorization(r);
     let hasMore = true;
     while (hasMore) {
-      const response = await this.request("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(r.resource) + "/comments?" + query, {
-        headers: { authorization },
-        redirect: "error",
-        signal: AbortSignal.timeout(8000),
-      });
+      const response = await requestJson(
+        "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(r.resource) + "/comments?" + query,
+        {
+          method: "GET",
+          headers: { authorization },
+          redirect: "error",
+          signal: AbortSignal.timeout(8000),
+        },
+        this.transport,
+      );
       if (!response.ok) throw new Error("Drive comments unavailable");
-      const page = Schema.decodeUnknownSync(Comments)(await response.json());
+      const page = Schema.decodeUnknownSync(Comments)(Option.getOrThrow(response.maybeBody));
       for (const comment of page.comments) {
         if (Option.contains(Option.fromUndefinedOr(comment.deleted), true)) continue;
         // A new reply also changes its parent's modifiedTime. Deliver the actual new post before an

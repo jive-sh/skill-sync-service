@@ -8,19 +8,17 @@ import { decodeAttachment } from "./attachment";
 export function slackBotFrom(value: unknown): Option.Option<SlackBot> {
   if (!Predicate.isObject(value) || !("state" in value)) return Option.none();
   const safe = (candidate: unknown): candidate is string => typeof candidate === "string" && !/xox[baprs]-/i.test(candidate);
-  if (value.state === "none") return Option.some({ state: "none" });
-  if (value.state === "invalid" && "reason" in value && safe(value.reason)) {
-    return Option.some({ state: "invalid", reason: value.reason.slice(0, 300) });
+  if (value["state"] === "none") return Option.some({ state: "none" });
+  if (value["state"] === "invalid" && "reason" in value) {
+    const reason = value["reason"];
+    if (safe(reason)) return Option.some({ state: "invalid", reason: reason.slice(0, 300) });
   }
-  if (
-    value.state === "valid" &&
-    "name" in value &&
-    safe(value.name) &&
-    "teamId" in value &&
-    typeof value.teamId === "string" &&
-    /^T[A-Z0-9]{1,99}$/.test(value.teamId)
-  ) {
-    return Option.some({ state: "valid", name: value.name.slice(0, 100), teamId: value.teamId });
+  if (value["state"] === "valid" && "name" in value && "teamId" in value) {
+    const name = value["name"];
+    const teamId = value["teamId"];
+    if (safe(name) && typeof teamId === "string" && /^T[A-Z0-9]{1,99}$/.test(teamId)) {
+      return Option.some({ state: "valid", name: name.slice(0, 100), teamId });
+    }
   }
   return Option.none();
 }

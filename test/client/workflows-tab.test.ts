@@ -98,7 +98,7 @@ beforeAll(async () => {
   Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 160 });
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 56 });
   Object.assign(globalThis, { matchMedia: window.matchMedia.bind(window) });
-  await import("../../src/client/workflows.tsx");
+  await import("../../src/client/workflows");
 });
 
 beforeEach(async () => {
@@ -116,7 +116,7 @@ afterEach(async () => {
   await until(() => Option.isNone(Option.fromNullOr(tab().firstChild)));
 });
 afterAll(async () => {
-  const { maybeWorkflowsRoot } = await import("../../src/client/workflows.tsx");
+  const { maybeWorkflowsRoot } = await import("../../src/client/workflows");
   Option.map(maybeWorkflowsRoot, (root) => root.unmount());
   Reflect.deleteProperty(window, "skillSyncWorkflows");
   // React schedules work on the next event loop turn, even when the tab already rendered nothing.
@@ -276,7 +276,7 @@ test("refresh replaces model readings and rejects private data before rendering 
 }, 30_000);
 
 test("Skill refinement shows the shared activity diagram with the SQLite dashboard's step records and links", async () => {
-  const { RefinementSteps } = await import("../../src/client/refinement.tsx");
+  const { RefinementSteps } = await import("../../src/client/refinement");
   const original = globalThis.IntersectionObserver;
   let maybeShow: Option.Option<() => void> = Option.none();
   Object.assign(globalThis, {

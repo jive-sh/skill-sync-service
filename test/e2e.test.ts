@@ -247,7 +247,7 @@ Object.defineProperty(globalThis, "WebSocketPair", { value: FakeWebSocketPair, c
 Object.defineProperty(globalThis, "WebSocketRequestResponsePair", { value: FakeWebSocketRequestResponsePair, configurable: true, writable: true });
 Object.defineProperty(globalThis, "Response", { value: PatchedResponse, configurable: true, writable: true });
 
-mock.module("cloudflare:workers", () => ({ DurableObject: FakeDurableObject }));
+await mock.module("cloudflare:workers", () => ({ DurableObject: FakeDurableObject }));
 
 const workerModule = await import("../src/index");
 const worker = workerModule.default;

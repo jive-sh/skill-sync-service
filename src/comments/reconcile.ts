@@ -1,4 +1,5 @@
 import { Option, Schema } from "effect";
+import { liveTransport, requestJson, type Transport } from "../http";
 import { creation, scope, type Publish, type Route } from "./events";
 
 const id = Schema.NonEmptyString;
@@ -83,13 +84,17 @@ export async function reconcile(
   r: Exclude<Route, { platform: "google-doc" }>,
   publish: Publish,
   since: number,
-  request: typeof fetch = fetch,
+  transport: Transport = liveTransport,
   maybeStorage: Option.Option<DurableObjectStorage> = Option.none(),
 ): Promise<void> {
   const get = async (url: string, authorization: string): Promise<unknown> => {
-    const response = await request(url, { redirect: "error", headers: { authorization, "user-agent": "skill-sync" }, signal: AbortSignal.timeout(8000) });
+    const response = await requestJson(
+      url,
+      { method: "GET", redirect: "error", headers: { authorization, "user-agent": "skill-sync" }, signal: AbortSignal.timeout(8000) },
+      transport,
+    );
     if (!response.ok) throw new Error("Comment check unavailable");
-    return response.json();
+    return Option.getOrThrow(response.maybeBody);
   };
   const report = (conversation: string, post: string, maybeTime: Option.Option<string> = Option.none()) =>
     publish(r, { kind: "comment", conversation, post, fallback: true, ...creation(maybeTime) }, "comment/" + post);
@@ -160,15 +165,20 @@ export async function reconcile(
       await changed(t.id);
     }
   } else if (r.platform === "slack") {
-    const auth = await request("https://slack.com/api/auth.test", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      headers: { authorization: "Bearer " + r.botToken, "content-type": "application/json" },
-      body: "{}",
-    });
+    const auth = await requestJson(
+      "https://slack.com/api/auth.test",
+      {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        headers: { authorization: "Bearer " + r.botToken, "content-type": "application/json" },
+        body: "{}",
+        readErrorBody: false,
+      },
+      transport,
+    );
     if (!auth.ok) throw new Error("Slack identity check unavailable");
-    const identity = Schema.decodeUnknownSync(Workspace)(await auth.json());
+    const identity = Schema.decodeUnknownSync(Workspace)(Option.getOrThrow(auth.maybeBody));
     if (identity.team_id !== r.tenant) throw new Error("Slack watch does not match its workspace");
     const history = Schema.decodeUnknownSync(Slack)(
       await get("https://slack.com/api/conversations.history?limit=100&channel=" + encodeURIComponent(r.resource), "Bearer " + r.botToken),
@@ -199,15 +209,20 @@ export async function reconcile(
     const parts = r.resource.split("/");
     const owner = Option.getOrElse(Option.fromUndefinedOr(parts[0]), () => "");
     const name = Option.getOrElse(Option.fromUndefinedOr(parts[1]), () => "");
-    const response = await request("https://api.github.com/graphql", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-      headers: { authorization: "Bearer " + r.token, "user-agent": "skill-sync", "content-type": "application/json" },
-      body: JSON.stringify({ query: recentReviews, variables: { owner, name } }),
-    });
+    const response = await requestJson(
+      "https://api.github.com/graphql",
+      {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        headers: { authorization: "Bearer " + r.token, "user-agent": "skill-sync", "content-type": "application/json" },
+        body: JSON.stringify({ query: recentReviews, variables: { owner, name } }),
+        readErrorBody: false,
+      },
+      transport,
+    );
     if (!response.ok) throw new Error("GitHub review check unavailable");
-    const { repository } = Schema.decodeUnknownSync(Reviews)(await response.json()).data;
+    const { repository } = Schema.decodeUnknownSync(Reviews)(Option.getOrThrow(response.maybeBody)).data;
     if (String(repository.databaseId) !== r.tenant || repository.nameWithOwner.toLowerCase() !== r.resource.toLowerCase()) {
       throw new Error("GitHub watch does not match its repository");
     }

@@ -240,14 +240,15 @@ for (const width of [390, 1280]) {
         const lastComputer = Option.getOrThrow(Option.fromUndefinedOr(computers.at(-1)));
         const inside = firstComputer.textTop - row.textBottom;
         const between = next.textTop - lastComputer.textBottom;
-        console.log(
-          `Account column at ${width} px, ${colorScheme}: ${cellText(row.cells, 0).replace("\n", " / ")} → first computer ${inside.toFixed(1)} px; ` +
-            `last computer → ${cellText(next.cells, 0).replace("\n", " / ")} ${between.toFixed(1)} px`,
-        );
-        expect(between).toBeGreaterThanOrEqual(2 * Math.max(inside, 0));
-        expect(between - inside).toBeGreaterThanOrEqual(12);
-        expect(next.ruleAbove).toBe(true);
-        expect(computers.every((computer) => !computer.ruleAbove)).toBe(true);
+        const accountLabel = cellText(row.cells, 0).replace("\n", " / ");
+        const nextLabel = cellText(next.cells, 0).replace("\n", " / ");
+        const firstGap = `Account column at ${width} px, ${colorScheme}: ${accountLabel} → first computer ${inside.toFixed(1)} px`;
+        const spacing = `${firstGap}; last computer → ${nextLabel} ${between.toFixed(1)} px`;
+        expect(between, spacing).toBeGreaterThanOrEqual(2 * Math.max(inside, 0));
+        expect(between - inside, spacing).toBeGreaterThanOrEqual(12);
+        expect(next.ruleAbove, spacing).toBe(true);
+        const noComputerRuleAbove = computers.every((computer) => !computer.ruleAbove);
+        expect(noComputerRuleAbove, spacing).toBe(true);
         checked++;
       });
       // Antigravity, Bedrock, a folder nobody is signed in to, an older daemon's folder, an account with limits on two

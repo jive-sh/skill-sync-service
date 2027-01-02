@@ -1,17 +1,6 @@
 {
+  "extends": "jive-abstract-backend-cloudflare/tsconfig.json",
   "compilerOptions": {
-    "lib": ["ESNext"],
-    "target": "ESNext",
-    "module": "Preserve",
-    "moduleDetection": "force",
-    "moduleResolution": "bundler",
-    "allowImportingTsExtensions": true,
-    "verbatimModuleSyntax": true,
-    "noEmit": true,
-    "strict": true,
-    "skipLibCheck": true,
-    "noUncheckedIndexedAccess": true,
-    "noImplicitOverride": true,
     "types": ["@cloudflare/workers-types"]
   },
   "include": ["alchemy.run.ts", "src/**/*.ts"],

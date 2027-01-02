@@ -21,13 +21,14 @@ import {
   type Snapshot,
   type SyncedSkill,
 } from "@jive-sh/skill-sync";
-import { Option, Predicate, Schema } from "effect";
+import { Effect, Option, Predicate, Schema } from "effect";
 import { Function, Query, Table } from "effect-qb";
 import { saveAccountReadings, SHARED_FIRST_REPORTS } from "./account-readings";
 import { decodeAttachment, DiscordBotSchema, encodeAttachment, type Attachment, type DaemonAttachment } from "./attachment";
 import { CommentDelivery } from "./comments/delivery";
 import { accountReadings, deviceTokens, files, firstRow, folders, machineRefinements, machines, rows, skills, sqlOf, syncedSkills } from "./database";
 import type { Env } from "./env";
+import { requestJson } from "./http";
 import { renameMachine } from "./machines";
 import { WorkflowHub } from "./mcp";
 import { FigmaSignIn } from "./oauth/figma";
@@ -517,7 +518,7 @@ export class Hub extends DurableObject<Env> {
 
     if (attachment.kind === "daemon") {
       if (this.workflows.receive(attachment, message)) {
-        if (message.type === "workflowCatalog") {
+        if (message["type"] === "workflowCatalog") {
           for (const dashboard of this.ctx.getWebSockets("dashboard")) {
             send(dashboard, { type: "workflowCatalogChanged", machineKey: attachment.machineKey });
           }
@@ -525,27 +526,29 @@ export class Hub extends DurableObject<Env> {
         return;
       }
       if (this.figma.receive(attachment, message)) return;
-      if (message.type === "commentAck" && "id" in message && typeof message.id === "string") {
-        await this.comments.acknowledge(attachment, message.id);
+      if (message["type"] === "commentAck" && "id" in message && typeof message["id"] === "string") {
+        await this.comments.acknowledge(attachment, message["id"]);
         return;
       }
-      if (message.type === "usage") {
+      if (message["type"] === "usage") {
         const rawAccounts: unknown = "accounts" in message ? message["accounts"] : [];
         const usage = accountsFrom(rawAccounts);
         const sent = Array.isArray(rawAccounts) ? rawAccounts.length : 0;
         const saved = await saveAccountReadings(this.env.DB, { machineKey: attachment.machineKey, usage, now: Date.now() });
         // What was kept and dropped, so whether a daemon's accounts reach the dashboard shows in the logs.
         const versionLabel = Option.getOrElse(attachment.version, () => "version unknown");
-        console.log(
-          `usage from the machine with key ${attachment.machineKey} (${versionLabel}): ${usage.length} accounts kept, ${sent - usage.length} dropped, ` +
-            `${saved.newSessions} sessions it had not reported before; ` +
-            usage.map(describeUsage).join(", "),
+        await Effect.runPromise(
+          Effect.log(
+            `usage from the machine with key ${attachment.machineKey} (${versionLabel}): ${usage.length} accounts kept, ${sent - usage.length} dropped, ` +
+              `${saved.newSessions} sessions it had not reported before; ` +
+              usage.map(describeUsage).join(", "),
+          ),
         );
         await this.invalidate(saved.sharedFirstReportsChanged ? ["account_readings", "session_first_reports"] : ["account_readings"]);
         await this.broadcast(Option.none());
         return;
       }
-      if (message.type === "refinement") {
+      if (message["type"] === "refinement") {
         const maybeRefinement = refinementFrom("refinement" in message ? message["refinement"] : {});
         if (Option.isNone(maybeRefinement)) return;
         const reported: MachineRefinement = {
@@ -567,7 +570,7 @@ export class Hub extends DurableObject<Env> {
         for (const dashboard of this.ctx.getWebSockets("dashboard")) send(dashboard, reported);
         return;
       }
-      if (message.type === "slackBot") {
+      if (message["type"] === "slackBot") {
         const maybeBot = slackBotFrom("bot" in message ? message["bot"] : {});
         if (Option.isNone(maybeBot)) return;
         const updated: DaemonAttachment = { ...attachment, slackBot: maybeBot };
@@ -575,7 +578,7 @@ export class Hub extends DurableObject<Env> {
         await this.broadcast(Option.none());
         return;
       }
-      if (message.type === "discordBot") {
+      if (message["type"] === "discordBot") {
         const maybeBot = discordBotFrom("bot" in message ? message["bot"] : {});
         if (Option.isNone(maybeBot)) return;
         const updated: DaemonAttachment = { ...attachment, discordBot: maybeBot };
@@ -817,13 +820,15 @@ export class Hub extends DurableObject<Env> {
     if (missing.length > 0) {
       const results = await Promise.all(missing.map((table) => readSnapshotTable(this.env, table)));
       // Which tables a wake or write cost, so what this cache saves shows in the logs.
-      console.log(
-        `snapshot tables read from D1: ${missing
-          .map((table, index) => {
-            const count = Option.match(Option.fromUndefinedOr(results[index]), { onNone: () => "?", onSome: (list) => String(list.length) });
-            return `${table} (${count} rows returned)`;
-          })
-          .join(", ")}`,
+      await Effect.runPromise(
+        Effect.log(
+          `snapshot tables read from D1: ${missing
+            .map((table, index) => {
+              const count = Option.match(Option.fromUndefinedOr(results[index]), { onNone: () => "?", onSome: (list) => String(list.length) });
+              return `${table} (${count} rows returned)`;
+            })
+            .join(", ")}`,
+        ),
       );
       const kept: Record<string, ReadonlyArray<unknown>> = {};
       missing.forEach((table, index) => {
@@ -839,7 +844,7 @@ export class Hub extends DurableObject<Env> {
         if (Object.keys(kept).length > 0) await this.ctx.storage.put(kept);
       } catch (cause) {
         // Over the 8 MB a stored value may hold: kept in memory only, so it is read from D1 again after the next wake.
-        console.error(`could not store the snapshot cache: ${cause instanceof Error ? cause.message : String(cause)}`);
+        await Effect.runPromise(Effect.logError(`could not store the snapshot cache: ${cause instanceof Error ? cause.message : String(cause)}`));
       }
     }
     return result;
@@ -958,9 +963,9 @@ export class Hub extends DurableObject<Env> {
   private async publishedVersion(): Promise<Option.Option<string>> {
     if (Date.now() < this.published.nextCheckAt) return this.published.maybeVersion;
     try {
-      const response = await fetch(DIST_TAGS_URL, { signal: AbortSignal.timeout(3_000) });
+      const response = await requestJson(DIST_TAGS_URL, { redirect: "follow", signal: AbortSignal.timeout(3_000) });
       if (!response.ok) throw new Error(`${response.status}`);
-      const rawDistTags: unknown = await response.json();
+      const rawDistTags = Option.getOrThrow(response.maybeBody);
       const maybeLatest = Option.map(Schema.decodeUnknownOption(Schema.Struct({ latest: Schema.String }))(rawDistTags), ({ latest }) => latest);
       this.published = { maybeVersion: maybeLatest, nextCheckAt: Date.now() + PUBLISHED_TTL_MS };
     } catch {

@@ -144,7 +144,7 @@ let maybeMountedRefinement: Option.Option<{ readonly unmount: () => void }> = Op
 
 afterAll(async () => {
   Option.map(maybeMountedRefinement, (root) => root.unmount());
-  const { maybeRefinementRoot } = await import("../../src/client/refinement.tsx");
+  const { maybeRefinementRoot } = await import("../../src/client/refinement");
   Option.map(maybeRefinementRoot, (root) => root.unmount());
   await new Promise<void>((resolve) => setImmediate(resolve));
   await GlobalRegistrator.unregister();
@@ -205,14 +205,14 @@ test("the Skill refinement tab heads each computer with its ID, or No ID, and ne
   // The tab's two imports from the platform are only drawn for a running workflow; these reports are not running.
   // The platform's dashboard, drawn for a running workflow, stands in as its header, recording where it would fetch figures.
   const figuresUrls: string[] = [];
-  mock.module("@jive-sh/workflow-platform/dashboard", () => ({
+  await mock.module("@jive-sh/workflow-platform/dashboard", () => ({
     WorkflowsDashboard: (props: { readonly header: unknown; readonly figuresUrl: (workflow: string) => string; readonly renderSteps: unknown }) => {
       expect(typeof props.renderSteps).toBe("function");
       figuresUrls.push(props.figuresUrl("pr-watch"));
       return props.header;
     },
   }));
-  mock.module("@jive-sh/workflow-platform/dashboard/dashboard.css", () => ({}));
+  await mock.module("@jive-sh/workflow-platform/dashboard/dashboard.css", () => ({}));
   const reason = "no configured account is bound to a writer: claude .claude claude-opus-4 (model not offered by any step)";
   deliver({
     type: "refinement",
@@ -229,7 +229,7 @@ test("the Skill refinement tab heads each computer with its ID, or No ID, and ne
       },
     },
   });
-  const refinementModule = await import("../../src/client/refinement.tsx");
+  const refinementModule = await import("../../src/client/refinement");
   if (Option.isNone(refinementModule.maybeRefinementRoot)) {
     maybeMountedRefinement = refinementModule.mountRefinement();
   }
