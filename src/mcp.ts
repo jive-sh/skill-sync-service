@@ -34,7 +34,10 @@ const maximumUuid = "ffffffff-ffff-ffff-ffff-ffffffffffff";
 const ClientEdit = Schema.Union([
   Schema.Struct({
     action: Schema.Literal("revoke"),
-    id: Schema.String.check(Schema.isUUID(), Schema.makeFilter((value) => value.toLowerCase() !== maximumUuid || value === maximumUuid)),
+    id: Schema.String.check(
+      Schema.isUUID(),
+      Schema.makeFilter((value) => value.toLowerCase() !== maximumUuid || value === maximumUuid),
+    ),
   }),
   Schema.Struct({
     action: Schema.Literal("issue"),
@@ -186,7 +189,10 @@ export class WorkflowHub {
           ),
         )[0],
       );
-      const entries = Option.getOrElse(Option.flatMap(maybeRow, (row) => decodeStoredEntries(row.entries)), () => []);
+      const entries = Option.getOrElse(
+        Option.flatMap(maybeRow, (row) => decodeStoredEntries(row.entries)),
+        () => [],
+      );
       return entries.map((entry) => ({ socket, device, entry }));
     });
   }
