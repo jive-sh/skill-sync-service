@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import { createHmac } from "node:crypto";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { Option, Predicate, Schema } from "effect";
@@ -232,6 +232,10 @@ class FakeSocket extends EventTarget implements WebSocket {
   }
   close(): void {
     this.readyState = 3;
+  }
+  disconnect(code: number): void {
+    this.close();
+    this.dispatchEvent(new CloseEvent("close", { code }));
   }
   ping(): void {}
   pong(): void {}
@@ -562,6 +566,75 @@ test("Discord resumes at the persisted sequence, skips other guilds and forwards
   second.frame(hello);
   expect(Option.getOrThrow(Option.fromUndefinedOr(frames.at(-1)))).toMatchObject({ op: 6, d: { session_id: "session", seq: 7 } });
   second.frame({ op: 7, ...nullData });
+});
+
+test.each([{ code: 4007 }, { code: 4009 }])("Discord starts a fresh session when checkpoint deletion fails after close $code", async ({ code }) => {
+  const { storage, data } = memory();
+  const deletion = Promise.withResolvers<never>();
+  const remove = vi.spyOn(storage, "delete").mockImplementation(() => deletion.promise);
+  const sockets: FakeSocket[] = [];
+  const frames: unknown[] = [];
+  const gateway = new DiscordGateway(
+    [{ ...route, platform: "discord", tenant: "123", botId: "77", resource: "12" }],
+    storage,
+    async () => unused("publish"),
+    () => {
+      const ws = new FakeSocket((text) => frames.push(JSON.parse(text)));
+      sockets.push(ws);
+      return ws;
+    },
+  );
+  const hello = { op: 10, d: { heartbeat_interval: 41000 } };
+  const ready = (session: string) => ({
+    op: 0,
+    t: "READY",
+    s: 1,
+    d: { session_id: session, resume_gateway_url: "wss://gateway.discord.gg", user: { id: "77" } },
+  });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.useFakeTimers();
+  try {
+    await gateway.connect();
+    const first = Option.getOrThrow(Option.fromUndefinedOr(sockets[0]));
+    first.frame(hello);
+    first.frame(ready("expired"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect([...data.values()]).toEqual([expect.objectContaining({ session: "expired" })]);
+
+    first.disconnect(code);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(remove).toHaveBeenCalledTimes(1);
+    const failure = new Error(`expired ${route.botToken}`);
+    if (code === 4007) deletion.reject(failure);
+    await vi.advanceTimersByTimeAsync(4999);
+    await gateway.connect();
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sockets).toHaveLength(2);
+    const second = Option.getOrThrow(Option.fromUndefinedOr(sockets[1]));
+    second.frame(hello);
+    expect(frames.at(-1)).toMatchObject({ op: 2 });
+    second.frame(ready("replacement"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    if (code === 4009) deletion.reject(failure);
+    first.disconnect(code);
+    first.frame({ op: 9, d: false });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls).toEqual([[expect.stringContaining("WARN"), `Could not delete the Discord resume checkpoint after close ${code}`]]);
+    expect(sockets).toHaveLength(2);
+
+    second.disconnect(4000);
+    await vi.advanceTimersByTimeAsync(5000);
+    const third = Option.getOrThrow(Option.fromUndefinedOr(sockets[2]));
+    third.frame(hello);
+    expect(frames.at(-1)).toMatchObject({ op: 6, d: { session_id: "replacement", seq: 1 } });
+  } finally {
+    vi.useRealTimers();
+    log.mockRestore();
+    remove.mockRestore();
+  }
 });
 
 test.each([429, 503])("Discord retries a failed thread lookup (%d) before checkpointing that dispatch", async (status) => {

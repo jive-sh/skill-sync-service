@@ -6,10 +6,12 @@ synced skills changed. The skills themselves live in a GitHub repository, which 
 
 ## Track the skills repository
 
-The deployment names one GitHub repository in `wrangler.jsonc`, with the Jive organization whose key reaches it over SSH:
+The deployment names one GitHub repository in the Worker's `env` in `alchemy.run.ts`, with the Jive organization whose
+key reaches it over SSH:
 
-```jsonc
-"vars": { "SKILLS_REPOSITORY": "ozyman42/skills", "SKILLS_REPOSITORY_ORGANIZATION": "ozyman42" }
+```ts
+SKILLS_REPOSITORY: "ozyman42/skills",
+SKILLS_REPOSITORY_ORGANIZATION: "ozyman42",
 ```
 
 Its top-level folders holding a `SKILL.md` are the synced skills. The service holds no skill file for a daemon that
@@ -250,12 +252,13 @@ Register the app once:
 
 ## Deploy the Worker
 
-A push to `main` runs the shared Jive pipeline. The production job builds the dashboard,
+A push to `main` runs the shared Jive pipeline, which calls the hooks `jive-abstract-backend-cloudflare` provides
+(`jive-backend-cloudflare cicd …` in `package.json`). The production job builds the dashboard,
 looks up the Jive organization server and requests a five-minute Cloudflare credential
-for `jive-skill-sync` using its GitHub Actions identity. Only then can Wrangler apply
-the D1 migrations in `migrations/` and deploy the Worker. There is no repository secret fallback.
-A brand-new credential is refused by D1 for a few seconds, so the deploy asks D1 for `SELECT 1` every
-2 seconds, for up to 60 seconds, before it migrates.
+for `jive-skill-sync` using its GitHub Actions identity. Only then does `alchemy deploy` run `alchemy.run.ts`,
+which applies the D1 migrations in `migrations/` and deploys the Worker. There is no repository secret fallback.
+A brand-new credential is refused by D1 for a few seconds, so before it deploys, the job asks the database that
+`jive.cloudflare.d1DatabaseId` in `package.json` names for `SELECT 1` every 2 seconds, for up to 60 seconds.
 
 ### Release order
 
@@ -278,6 +281,6 @@ service then refuses older daemons with HTTP 426 and a message to run `skill-syn
 The organization owner connects Cloudflare with **Deployments** selected and enables
 **Sensitive scopes → Account API Token Provisioning** on Cloudflare’s consent page.
 The repository needs the **deploy** grant for this Worker on that connection. If the
-connection is replaced, update its ID in [the deploy hook](ci/deploy.ts) and grant the
+connection is replaced, update its ID in `jive.cloudflare.connection` in [package.json](package.json) and grant the
 repository access on the new connection. Cloudflare scopes the temporary credential
 to the account, so it can write other Workers and D1 databases until it expires.

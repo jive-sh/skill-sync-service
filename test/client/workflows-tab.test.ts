@@ -159,6 +159,18 @@ test("the chosen computer supplies the diagram, child links, connection labels a
   await until(() => Option.isSome(maybeFind()));
 }, 30_000);
 
+test("the dashboard accepts extra envelope metadata but rejects extra edge data", async () => {
+  req(0).reply(Response.json({ graphs: [], metadata: "new" }));
+  await until(() => textOf(Option.some(tab())).includes("has no workflows"));
+  refresh(Option.some(computer));
+  await until(() => requests.length === 2);
+  const edges = parent.edges.map((edge) => ({ ...edge, private: true }));
+  req(1).reply(Response.json({ graphs: [{ ...parent, edges }], workflowActivity: true }));
+  await until(() => textOf(Option.some(tab())).includes("Could not load workflows"));
+  expect(Option.isNone(maybeDiagram())).toBeTrue();
+  expect(requests).toHaveLength(2);
+});
+
 test("the key stays open while loading, with an old daemon, no workflows, an error or no online computer", async () => {
   const legend = Option.getOrThrow(maybeKey());
   legend.click();

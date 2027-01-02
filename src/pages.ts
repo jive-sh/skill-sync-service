@@ -218,7 +218,7 @@ export const dashboardPage = (version: string): Response =>
  .skill{padding:.15rem 0}
  .badge{font-size:.75rem;padding:.05rem .45rem;border-radius:1rem;border:1px solid var(--line);color:var(--muted)}
  .badge.synced{color:var(--ok);border-color:currentColor} .badge.local{color:var(--fg)}
- .state{font-size:.85rem} .ok{color:var(--ok)} .warn{color:var(--warn)}
+ .state{font-size:.85rem;overflow-wrap:anywhere} .ok{color:var(--ok)} .warn{color:var(--warn)}
  @keyframes spin{to{transform:rotate(360deg)}}
  .empty{color:var(--muted);font-size:.9rem;margin:.3rem 0}
  table.usage{border-collapse:collapse;width:100%;font-size:.88rem;background:var(--card);border:1px solid var(--line);border-radius:.6rem}
@@ -327,7 +327,12 @@ const inviteLink = (applicationId) => ${JSON.stringify(INVITE_LINK_TEMPLATE)}.re
 function folderState(machine, folder) {
   if (!folder.enabled) return ["not syncing", ""];
   if (!machine.online) return ["daemon offline", ""];
-  if (folder.state === "attention") return ["needs attention: " + (folder.detail ?? ""), "warn"];
+  if (folder.state === "attention") {
+    if (folder.recovery === "automatic" || folder.recovery === "unknown") {
+      return [folder.detail || "Not syncing. Retrying automatically.", ""];
+    }
+    return [folder.detail ? "needs attention: " + folder.detail : "needs attention", "warn"];
+  }
   return ["in sync", "ok"];
 }
 

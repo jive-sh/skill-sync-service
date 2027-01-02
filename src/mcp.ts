@@ -8,34 +8,45 @@ import { formatWorkflowId, isWorkflowSlug, parseWorkflowId, slugOf } from "@jive
 import { Query } from "effect-qb";
 import { batch, deviceTokens, firstRow, machines, mcpClients, mcpClientWorkflows, rows, storageRows, workflowCatalogs, workflowDiagrams } from "./database";
 import { decodeActivity } from "./workflow-activity";
-import { workflowGraphs, type WorkflowGraph } from "./workflow-graphs";
+import { decodeWorkflowGraphs, WorkflowGraphs } from "./workflow-graphs";
 import type { Env } from "./env";
 import { decodeAttachment, type Attachment } from "./attachment";
 import { hasSession, randomToken } from "./session";
 import { sha256Hex } from "./util";
 
 type Device = Extract<Attachment, { kind: "daemon" }>;
-const id = z.string().min(1).max(256);
-/** A workflow as clients name it: `<machine ID>.<workflow slug>` (`parseWorkflowId`). */
-const workflow = z
-  .string()
-  .min(3)
-  .max(200)
-  .refine((value) => Option.isSome(Option.fromUndefinedOr(parseWorkflowId(value))), "Expected <machine ID>.<workflow>");
-const catalog = z.array(z.object({ workflow: z.string().refine(isWorkflowSlug), name: id, description: z.string() })).max(256);
-type Entry = z.infer<typeof catalog>[number];
-const access = z.enum(["read", "direct"]);
-const edit = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("revoke"), id: z.uuid() }),
-  z.strictObject({
-    action: z.literal("issue"),
-    name: z.string().trim().min(1).max(80),
-    access,
-    workflows: z.array(workflow).min(1).max(128),
+const Catalog = Schema.Array(
+  Schema.Struct({
+    workflow: Schema.String.check(Schema.makeFilter((value) => isWorkflowSlug(value))),
+    name: Schema.NonEmptyString.check(Schema.isMaxLength(256)),
+    description: Schema.String,
+  }),
+).check(Schema.isMaxLength(256));
+const decodeCatalog = Schema.decodeUnknownOption(Catalog);
+const decodeStoredEntries = Schema.decodeUnknownOption(Schema.fromJsonString(Catalog));
+const Access = Schema.Literals(["read", "direct"]);
+const isAccess = Schema.is(Access);
+type Grant = { readonly id: string; readonly access: typeof Access.Type };
+const isWorkflowId = (value: string) => Option.isSome(Option.fromUndefinedOr(parseWorkflowId(value)));
+const WorkflowId = Schema.String.check(Schema.isBetweenLength(3, 200), Schema.makeFilter(isWorkflowId));
+// The previous decoder admitted the maximum UUID only in lowercase.
+const maximumUuid = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+const ClientEdit = Schema.Union([
+  Schema.Struct({
+    action: Schema.Literal("revoke"),
+    id: Schema.String.check(
+      Schema.isUUID(),
+      Schema.makeFilter((value) => value.toLowerCase() !== maximumUuid || value === maximumUuid),
+    ),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("issue"),
+    name: Schema.Trim.check(Schema.isBetweenLength(1, 80)),
+    access: Access,
+    workflows: Schema.Array(WorkflowId).check(Schema.isBetweenLength(1, 128)),
   }),
 ]);
-type Grant = { readonly id: string; readonly access: z.infer<typeof access> };
-const isAccess = Schema.is(Schema.Literals(["read", "direct"]));
+const decodeClientEdit = Schema.decodeUnknownOption(ClientEdit, { onExcessProperty: "error" });
 /** A client's workflow, stored by machine key: a rename of the machine changes the ID shown, never the binding. */
 type Binding = { readonly machine_key: string; readonly workflow: string; readonly device_hash: string };
 type Operation = "describe" | "listTasks" | "getTask" | "submitEvent";
@@ -57,7 +68,16 @@ const emptyGraphsJson = Schema.encodeSync(Schema.Struct({ graphs: Schema.OptionF
 const nullEnvelopeBody = () => JSON.parse("null");
 const encodeStoredGraphsNull = () => "null";
 
-const storedCatalogSchema = z.union([z.null(), workflowGraphs, z.object({ graphs: workflowGraphs, workflowActivity: z.literal(true) })]);
+// Envelope metadata can evolve independently of the strict graph declarations.
+const StoredCatalog = Schema.fromJsonString(
+  Schema.OptionFromNullOr(
+    Schema.Union([
+      WorkflowGraphs,
+      Schema.StructWithRest(Schema.Struct({ graphs: WorkflowGraphs, workflowActivity: Schema.Literal(true) }), [Schema.Record(Schema.String, Schema.Unknown)]),
+    ]),
+  ),
+);
+const decodeStoredCatalog = Schema.decodeUnknownOption(StoredCatalog, { onExcessProperty: "error" });
 
 interface PendingRequest {
   readonly connection: string;
@@ -83,15 +103,14 @@ export class WorkflowHub {
     if (!Predicate.isObject(message) || !("type" in message)) return false;
     if (message.type === "workflowCatalog") {
       const withinSize = bytes.encode(JSON.stringify(message)).length <= maxSize;
-      const parsed = withinSize && "workflows" in message ? catalog.safeParse(message.workflows) : { success: false as const };
-      const entries: Entry[] = parsed.success ? parsed.data : [];
-      const diagrams = parsed.success && "graphs" in message ? workflowGraphs.safeParse(message.graphs) : { success: false as const };
+      const maybeEntries = withinSize && "workflows" in message ? decodeCatalog(message.workflows) : Option.none();
+      const entries = Option.getOrElse(maybeEntries, () => []);
+      const maybeGraphs = Option.isSome(maybeEntries) && "graphs" in message ? decodeWorkflowGraphs(message.graphs) : Option.none();
       // Even an older or invalid report replaces the last one. Never show obsolete steps after a reload.
-      const serializedGraphs = !diagrams.success
-        ? encodeStoredGraphsNull()
-        : JSON.stringify(
-            "workflowActivity" in message && message.workflowActivity === true ? { graphs: diagrams.data, workflowActivity: true } : diagrams.data,
-          );
+      const serializedGraphs = Option.match(maybeGraphs, {
+        onNone: encodeStoredGraphsNull,
+        onSome: (graphs) => JSON.stringify("workflowActivity" in message && message.workflowActivity === true ? { graphs, workflowActivity: true } : graphs),
+      });
       storageRows(
         this.ctx.storage.sql,
         Query.upsert(workflowDiagrams, { connection: device.connection, graphs: serializedGraphs }, ["connection"], {
@@ -170,13 +189,10 @@ export class WorkflowHub {
           ),
         )[0],
       );
-      const entries: Entry[] = Option.match(maybeRow, {
-        onNone: () => [],
-        onSome: (row) => {
-          const parsed = catalog.safeParse(JSON.parse(row.entries));
-          return parsed.success ? parsed.data : [];
-        },
-      });
+      const entries = Option.getOrElse(
+        Option.flatMap(maybeRow, (row) => decodeStoredEntries(row.entries)),
+        () => [],
+      );
       return entries.map((entry) => ({ socket, device, entry }));
     });
   }
@@ -254,31 +270,18 @@ export class WorkflowHub {
       )[0],
     );
     // Connections can survive a deployment with a plain array from the previous hub.
-    const parsedStored = Option.match(maybeRow, {
-      onNone: () => ({ kind: "empty" as const }),
-      onSome: (row) => {
-        const parsed = storedCatalogSchema.safeParse(JSON.parse(row.graphs));
-        if (!parsed.success) return { kind: "empty" as const };
-        const maybeData = Option.fromNullOr(parsed.data);
-        if (Option.isNone(maybeData)) return { kind: "empty" as const };
-        const data = maybeData.value;
-        if (Array.isArray(data)) return { kind: "graphs" as const, graphs: data };
-        return { kind: "activity" as const, graphs: data.graphs };
-      },
+    const maybeStored = Option.flatMap(maybeRow, (row) => Option.flatten(decodeStoredCatalog(row.graphs)));
+    const { catalog, activityGraphs } = Option.match(maybeStored, {
+      onNone: () => ({ catalog: emptyGraphsJson, activityGraphs: Option.none() }),
+      onSome: (stored) =>
+        "graphs" in stored
+          ? { catalog: { graphs: stored.graphs, workflowActivity: stored.workflowActivity }, activityGraphs: Option.some(stored.graphs) }
+          : { catalog: { graphs: stored }, activityGraphs: Option.none() },
     });
-    const catalogView:
-      | { readonly graphs: ReadonlyArray<WorkflowGraph> }
-      | typeof emptyGraphsJson
-      | { readonly graphs: ReadonlyArray<WorkflowGraph>; readonly workflowActivity: true } =
-      parsedStored.kind === "empty"
-        ? emptyGraphsJson
-        : parsedStored.kind === "graphs"
-          ? { graphs: parsedStored.graphs }
-          : { graphs: parsedStored.graphs, workflowActivity: true };
     return Option.some({
       ...maybeCurrent.value,
-      catalog: catalogView,
-      activityGraphs: parsedStored.kind === "activity" ? Option.some(parsedStored.graphs) : Option.none(),
+      catalog,
+      activityGraphs,
       maybeRevision: Option.map(maybeRow, (row) => row.graphs),
     });
   }
@@ -367,9 +370,9 @@ export class WorkflowHub {
       return envelope({ error: "Request too large" }, 413);
     }
     const rawAction: unknown = await request.json().catch(() => ({}));
-    const action = edit.safeParse(rawAction);
-    if (!action.success) return envelope({ error: "Choose a client name, access level and workflows" }, 400);
-    const data = action.data;
+    const maybeAction = decodeClientEdit(rawAction);
+    if (Option.isNone(maybeAction)) return envelope({ error: "Choose a client name, access level and workflows" }, 400);
+    const data = maybeAction.value;
     if (data.action === "revoke") {
       await rows(db, Query.delete(mcpClients).pipe(Query.where(Query.eq(mcpClients.id, data.id))));
       return envelope({ revoked: data.id });
@@ -481,6 +484,9 @@ export class WorkflowHub {
         return asToolResult(failed(interrupted));
       }
     };
+    // The MCP SDK requires Zod schemas for registerTool input.
+    const id = z.string().min(1).max(256);
+    const workflow = z.string().min(3).max(200).refine(isWorkflowId, "Expected <machine ID>.<workflow>");
     server.registerTool(
       "workflows_list",
       {

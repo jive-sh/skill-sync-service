@@ -303,6 +303,25 @@ test("only dashboard sessions issue and revoke scoped tokens, which MCP cannot r
   expect(db.query("SELECT COUNT(*) AS n FROM mcp_client_workflows").get()).toEqual({ n: 0 });
 });
 
+test("invalid client edits cannot grant or revoke access", async () => {
+  const { admin, issue, post } = await setup();
+  const { id, token } = await issue();
+  const valid = { action: "issue", name: "demo", access: "read", workflows: [workflow] };
+  for (const edit of [
+    { ...valid, extra: true },
+    { ...valid, name: "   " },
+    { ...valid, name: "a".repeat(81) },
+    { ...valid, workflows: [] },
+    { ...valid, workflows: Array.from({ length: 129 }, () => workflow) },
+    { action: "revoke", id, extra: true },
+    { action: "revoke", id: "invalid" },
+    { action: "revoke", id: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" },
+  ]) {
+    expect((await admin(Option.some(edit))).status).toBe(400);
+  }
+  expect((await post(token, hello)).status).toBe(200);
+});
+
 test("a client's workflows are stored by machine key and workflow, and shown by machine ID", async () => {
   const { admin, issue, db } = await setup();
   const { id } = await issue("read", [workflow, other]);
@@ -523,6 +542,35 @@ const inspect = (hub: WorkflowHub, name = "Watch") =>
       headers: { cookie: "skill_sync_session=opaque" },
     }),
   );
+
+test("the 64 KiB limit counts the entire UTF-8 catalogue and an oversized replacement clears activity", async () => {
+  const { a, hub } = await setup();
+  const get = () => hub.dashboard(new Request(host + "/dashboard/workflows?machine=" + machine, { headers: { cookie: "skill_sync_session=opaque" } }));
+  const withDescription = (description: string) => ({ ...report, graphs: [{ name: "Watch", description, steps: [], edges: [] }] });
+  const remaining = 64 * 1024 - new TextEncoder().encode(JSON.stringify(withDescription("é"))).length;
+  const description = "é" + "a".repeat(remaining);
+  const full = withDescription(description);
+  hub.receive(a.owner, full);
+  expect(await jsonOf(await get())).toEqual({ graphs: full.graphs, workflowActivity: true });
+  hub.receive(a.owner, withDescription(description + "a"));
+  expect(await jsonOf(await get())).toEqual(nullGraphs);
+  expect((await inspect(hub)).status).toBe(404);
+  expect(a.sent).toHaveLength(0);
+});
+
+test("stored catalogue metadata stays private and invalid nested declarations cannot enable activity", async () => {
+  const { a, hub, db } = await setup();
+  const read = async (graphs: unknown) => {
+    const stored = { graphs, workflowActivity: true, metadata: "private" };
+    db.query("UPDATE workflow_diagrams SET graphs = ? WHERE connection = ?").run(JSON.stringify(stored), a.owner.connection);
+    return jsonOf(await hub.dashboard(new Request(host + "/dashboard/workflows?machine=" + machine, { headers: { cookie: "skill_sync_session=opaque" } })));
+  };
+  expect(await read(report.graphs)).toEqual({ graphs: report.graphs, workflowActivity: true });
+  const invalid = report.graphs.map((graph) => ({ ...graph, steps: graph.steps.map((step) => ({ ...step, args: {} })) }));
+  expect(await read(invalid)).toEqual(nullGraphs);
+  expect((await inspect(hub)).status).toBe(404);
+  expect(a.sent).toHaveLength(0);
+});
 
 test.each([
   { version: "legacy", snapshot: activity },

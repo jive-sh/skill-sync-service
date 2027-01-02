@@ -1,14 +1,14 @@
 /**
- * End-to-end check of this service against the published `@jive-sh/skill-sync` daemon and CLI binaries.
+ * End-to-end checks of this service against both the published and the candidate daemon and CLI binaries.
  *
  * Runs the real Worker fetch handler (`src/index.ts`) and `Hub` Durable Object (`src/hub.ts`) in-process over
  * `Bun.serve` with an in-memory migrated D1 database and a local bare git skills repository, while spawning two
- * isolated instances of the published `skill-sync-daemon` and invoking the published `skill-sync` CLI (`login`,
+ * isolated instances of the selected `skill-sync-daemon` and invoking the matching `skill-sync` CLI (`login`,
  * `add`, `list`, `logout`).
  */
 import { afterAll, expect, mock, test } from "bun:test";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { Option, Predicate, Record as Rec, Schema } from "effect";
+import { Option, Predicate, Schema } from "effect";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -388,14 +388,36 @@ function makeR2Bucket(): R2Bucket {
   };
 }
 
+interface MigrationRace {
+  readonly retiredMachines: Set<string>;
+  readonly writes: { readonly machineKey: string; readonly competing: number; readonly upload: number }[];
+}
+
+type FileRoutes = "available" | "retired" | MigrationRace;
+const racePath = "race/SKILL.md";
+const winningEdit = "---\nname: race\ndescription: Migration race.\n---\n\nNewer service edit.\n";
+
+interface RetiredRequest {
+  readonly machineKey: string;
+  readonly route: string;
+  readonly status: number;
+}
+
 interface RunningService {
   readonly endpoint: string;
   readonly db: Database;
+  readonly refuseNextRepositoryRead: Set<string>;
+  readonly retiredRequests: ReadonlyArray<RetiredRequest>;
   readonly devToken: string;
   readonly stop: () => Promise<void>;
 }
 
-function startService(input: { readonly devToken: string; readonly skillsRepository: string; readonly skillsRepositoryOrganization: string }): RunningService {
+function startService(input: {
+  readonly devToken: string;
+  readonly skillsRepository: string;
+  readonly skillsRepositoryOrganization: string;
+  readonly fileRoutes: FileRoutes;
+}): RunningService {
   const db = migratedDatabase();
   const hubSqlDb = new Database(":memory:");
   const activeSockets = new Map<WebSocket, ReadonlySet<string>>();
@@ -476,10 +498,49 @@ function startService(input: { readonly devToken: string; readonly skillsReposit
     SKILLS_REPOSITORY_ORGANIZATION: input.skillsRepositoryOrganization,
   };
 
+  const refuseNextRepositoryRead = new Set<string>();
+  const retiredRequests: RetiredRequest[] = [];
   const bunServer = Bun.serve<WsBridgeData>({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request, server) {
+      const url = new URL(request.url);
+      const { pathname } = url;
+      const fileRoute = pathname === "/files" || pathname === "/skills" || pathname.startsWith("/skills/") || pathname.startsWith("/content/");
+      const routes = input.fileRoutes;
+      const maybeKey = Option.fromNullOr(request.headers.get(MACHINE_KEY_HEADER));
+      const retiredHere = typeof routes === "object" && Option.exists(maybeKey, (key) => routes.retiredMachines.has(key));
+      if (fileRoute && (routes === "retired" || retiredHere)) {
+        // Authenticate through the Worker, but never forward a legacy write to its file handlers.
+        const isListing = request.method === "GET" && pathname === "/files";
+        const listing = isListing ? request : new Request(new URL("/files?since=0", url).href, { headers: request.headers });
+        const response = await worker.fetch(listing, env);
+        if (response.status !== 200) return response;
+        const machineKey = Option.getOrThrow(maybeKey);
+        const error = `skill files sync through the GitHub repository ${input.skillsRepository}, not this service: run \`skill-sync upgrade\``;
+        const retired = Response.json({ error }, { status: 410 });
+        retiredRequests.push({ machineKey, route: `${request.method} ${pathname}${url.search}`, status: retired.status });
+        return retired;
+      }
+      if (typeof routes === "object" && request.method === "PUT" && pathname === "/files" && routes.writes.length === 0) {
+        // A already listed the files. Commit a newer edit through the real Worker before it receives A's upload.
+        const machineKey = Option.getOrThrow(maybeKey);
+        const edit = { path: racePath, hash: await sha256Hex(winningEdit), content: btoa(winningEdit), editedAt: Date.now() };
+        const competing = await worker.fetch(
+          new Request(request.url, {
+            method: "PUT",
+            headers: { authorization: `Bearer ${input.devToken}`, [MACHINE_KEY_HEADER]: machineKey, "content-type": "application/json" },
+            body: JSON.stringify(edit),
+          }),
+          env,
+        );
+        const upload = await worker.fetch(request, env);
+        routes.writes.push({ machineKey, competing: competing.status, upload: upload.status });
+        return upload;
+      }
+      if (request.method === "GET" && pathname === "/skills-repository") {
+        if (Option.isSome(maybeKey) && refuseNextRepositoryRead.delete(maybeKey.value)) return new Response("Unavailable", { status: 503 });
+      }
       const response = await worker.fetch(request, env);
       const maybeServerSocket = Option.fromUndefinedOr(upgradedSockets.get(response));
       if (Option.isSome(maybeServerSocket)) {
@@ -514,6 +575,8 @@ function startService(input: { readonly devToken: string; readonly skillsReposit
   return {
     endpoint,
     db,
+    refuseNextRepositoryRead,
+    retiredRequests,
     devToken: input.devToken,
     stop: async () => {
       for (const ws of [...activeSockets.keys()]) {
@@ -640,7 +703,17 @@ function preparePublishedBinaries(binDir: string): { readonly version: string; r
   if (Option.isNone(maybeMatched)) {
     throw new Error(`No published @jive-sh/skill-sync platform binary found for ${process.platform}-${process.arch}`);
   }
-  const sourceBinary = maybeMatched.value.binaryPath;
+  return installBinaries({ binDir, sourceBinary: maybeMatched.value.binaryPath, version: baseManifest.version });
+}
+
+function prepareCandidateBinaries(binDir: string) {
+  const source = join(Option.getOrThrow(Option.fromUndefinedOr(process.env["RUNNER_TEMP"])), "skill-sync");
+  const manifest = Schema.fromJsonString(Schema.Struct({ name: Schema.Literal("@jive-sh/skill-sync"), version: Schema.NonEmptyString }));
+  const { version } = Schema.decodeUnknownSync(manifest)(readFileSync(join(source, "package.json"), "utf8"));
+  return installBinaries({ binDir, sourceBinary: join(source, "dist", "linux-x64", "multi-call-binary"), version });
+}
+
+function installBinaries({ binDir, sourceBinary, version }: { readonly binDir: string; readonly sourceBinary: string; readonly version: string }) {
   mkdirSync(binDir, { recursive: true });
   const installCommand = (name: string): string => {
     const target = join(binDir, name);
@@ -654,7 +727,7 @@ function preparePublishedBinaries(binDir: string): { readonly version: string; r
     return target;
   };
   return {
-    version: baseManifest.version,
+    version,
     cli: installCommand("skill-sync"),
     daemon: installCommand("skill-sync-daemon"),
   };
@@ -770,6 +843,9 @@ const DashboardSnapshotSchema = Schema.Struct({
         Schema.Struct({
           path: Schema.String,
           enabled: Schema.Boolean,
+          state: Schema.Literals(["idle", "attention"]),
+          recovery: Schema.OptionFromOptionalKey(Schema.Literals(["automatic", "manual", "unknown"])),
+          detail: Schema.OptionFromNullOr(Schema.String),
         }),
       ),
     }),
@@ -799,10 +875,9 @@ const HeadMovedResponseSchema = Schema.Struct({
 });
 
 function spawnEnvFor(home: string, shimDir: string): Record<string, string> {
-  const baseEnv = Rec.getSomes(Rec.map(process.env, Option.fromUndefinedOr));
-  const currentPath = Option.getOrElse(Option.fromUndefinedOr(baseEnv["PATH"]), () => "/usr/bin:/bin");
+  const currentPath = Option.getOrElse(Option.fromUndefinedOr(process.env["PATH"]), () => "/usr/bin:/bin");
   return {
-    ...baseEnv,
+    CI: "true",
     HOME: home,
     PATH: `${shimDir}${delimiter}${currentPath}`,
   };
@@ -816,7 +891,7 @@ interface DaemonHandle {
   readonly stop: () => Promise<void>;
 }
 
-async function startPublishedDaemon(input: {
+async function startDaemon(input: {
   readonly home: string;
   readonly endpoint: string;
   readonly shimDir: string;
@@ -989,17 +1064,44 @@ async function connectDashboard(endpoint: string, cookie: string): Promise<Dashb
 }
 
 test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across two machines via the repository, rename, and log out", async () => {
+  await syncMachines({ source: "published", fileRoutes: "available" });
+}, 60_000);
+
+test("candidate daemons report automatic recovery and preserve a manual conflict during a service outage", async () => {
+  await syncMachines({ source: "candidate", fileRoutes: "available" });
+}, 120_000);
+
+test("both candidate daemons receive 410 on their first file listing and sync through Git in both directions", async () => {
+  await syncMachines({ source: "candidate", fileRoutes: "retired" });
+}, 120_000);
+
+test("a 409 during the last upload seeds Git with the newer service edit and a second daemon receives it after 410", async () => {
+  await syncMachines({ source: "candidate", fileRoutes: { retiredMachines: new Set(), writes: [] } });
+}, 60_000);
+
+async function syncMachines({ source, fileRoutes }: { readonly source: "published" | "candidate"; readonly fileRoutes: FileRoutes }) {
   const root = mkdtempSync(join(tmpdir(), "ss-e2e-"));
   const organization = "test-org";
   const repository = `${organization}/skills`;
-  const service = startService({ devToken: "devtok", skillsRepository: repository, skillsRepositoryOrganization: organization });
+  const service = startService({ devToken: "devtok", skillsRepository: repository, skillsRepositoryOrganization: organization, fileRoutes });
+  // The hub also looks up the latest release on npm. Its availability must not affect these snapshots.
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = new Proxy(originalFetch, {
+    apply(target, _receiver, args: Parameters<typeof fetch>) {
+      const [input] = args;
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin !== service.endpoint) return Promise.resolve(new Response("Offline", { status: 503 }));
+      return target(...args);
+    },
+  });
   let maybeDaemonA: Option.Option<DaemonHandle> = Option.none();
   let maybeDaemonB: Option.Option<DaemonHandle> = Option.none();
   let maybeDashboard: Option.Option<WebSocket> = Option.none();
 
   try {
-    const binaries = preparePublishedBinaries(join(root, "bin"));
-    const { shimDir } = setupLocalSkillsGitRepo(root, organization, repository);
+    const binDir = join(root, "bin");
+    const binaries = source === "published" ? preparePublishedBinaries(binDir) : prepareCandidateBinaries(binDir);
+    const { bareRepo, shimDir } = setupLocalSkillsGitRepo(root, organization, repository);
 
     const sessionResponse = await fetch(`${service.endpoint}/dev/session?token=${service.devToken}`, { redirect: "manual" });
     const setCookie = Option.getOrThrow(Option.fromNullOr(sessionResponse.headers.get("set-cookie")));
@@ -1007,7 +1109,7 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
     const dashboard = await connectDashboard(service.endpoint, cookie);
     maybeDashboard = Option.some(dashboard.socket);
 
-    const daemonA = await startPublishedDaemon({
+    const daemonA = await startDaemon({
       home: join(root, "a"),
       endpoint: service.endpoint,
       shimDir,
@@ -1015,7 +1117,7 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
     });
     maybeDaemonA = Option.some(daemonA);
 
-    const daemonB = await startPublishedDaemon({
+    const daemonB = await startDaemon({
       home: join(root, "b"),
       endpoint: service.endpoint,
       shimDir,
@@ -1043,7 +1145,7 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
     const machineInLatest = (key: string) =>
       Option.flatMap(Option.fromUndefinedOr(dashboard.snapshots.at(-1)), (snap) => Option.fromUndefinedOr(snap.machines.find((m) => m.key === key)));
 
-    // Both real daemons connect, report the published package version, and start with their folders unticked.
+    // Both real daemons connect, report their package version, and start with their folders unticked.
     await waitFor({
       check: () => {
         const maybeA = machineInLatest(daemonA.machine.key);
@@ -1062,6 +1164,20 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
     expect(Option.getOrThrow(machineInLatest(daemonA.machine.key)).daemonVersion).toEqual(Option.some(binaries.version));
     expect(Option.getOrThrow(machineInLatest(daemonB.machine.key)).daemonVersion).toEqual(Option.some(binaries.version));
 
+    if (typeof fileRoutes === "object") {
+      fileRoutes.retiredMachines.add(daemonB.machine.key);
+      const local = join(daemonA.skillsFolder, racePath);
+      mkdirSync(dirname(local), { recursive: true });
+      writeFileSync(local, "---\nname: race\ndescription: Migration race.\n---\n\nOlder edit on A.\n");
+      const earlier = new Date(Date.now() - 60_000);
+      utimesSync(local, earlier, earlier);
+      const added = await fetch(`${service.endpoint}/skills/race`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${service.devToken}`, [MACHINE_KEY_HEADER]: daemonA.machine.key },
+      });
+      expect(added.status).toBe(200);
+    }
+
     // Enable both folders from the dashboard.
     dashboard.socket.send(JSON.stringify({ type: "setFolder", machineKey: daemonA.machine.key, path: daemonA.skillsFolder, enabled: true }));
     dashboard.socket.send(JSON.stringify({ type: "setFolder", machineKey: daemonB.machine.key, path: daemonB.skillsFolder, enabled: true }));
@@ -1079,7 +1195,38 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
       timeoutMs: 10_000,
     });
 
-    // Author a skill on machine A and add it via the published `skill-sync add` CLI.
+    if (typeof fileRoutes === "object") {
+      const hasWinner = (daemon: DaemonHandle) => {
+        const path = join(daemon.skillsFolder, racePath);
+        return existsSync(path) && readFileSync(path, "utf8") === winningEdit;
+      };
+      await waitFor({
+        check: () => (hasWinner(daemonA) && hasWinner(daemonB) ? Option.some(true) : Option.none()),
+        label: () => `the newer service edit reaches both folders\nA logs:\n${daemonA.logs()}\nB logs:\n${daemonB.logs()}`,
+        timeoutMs: 25_000,
+      });
+      expect(fileRoutes.writes).toEqual([{ machineKey: daemonA.machine.key, competing: 200, upload: 409 }]);
+      expect(service.retiredRequests).toEqual([{ machineKey: daemonB.machine.key, route: "GET /files?since=0", status: 410 }]);
+      const committed = Bun.spawnSync(["git", "show", `main:${racePath}`], { cwd: bareRepo, stdout: "pipe", stderr: "pipe" });
+      expect(Option.fromNullOr(committed.exitCode)).toEqual(Option.some(0));
+      expect(committed.stdout.toString()).toBe(winningEdit);
+      return;
+    }
+
+    if (fileRoutes === "retired") {
+      expect((await fetch(`${service.endpoint}/files?since=0`)).status).toBe(401);
+      await waitFor({
+        check: () => (service.retiredRequests.length >= 2 ? Option.some(true) : Option.none()),
+        label: () => `both daemons attempt their final service sync\nA logs:\n${daemonA.logs()}\nB logs:\n${daemonB.logs()}`,
+        timeoutMs: 15_000,
+      });
+      for (const machineKey of [daemonA.machine.key, daemonB.machine.key]) {
+        const requests = service.retiredRequests.filter((item) => item.machineKey === machineKey);
+        expect(requests).toEqual([{ machineKey, route: "GET /files?since=0", status: 410 }]);
+      }
+    }
+
+    // Author a skill on machine A and add it via the matching CLI.
     const t0 = Date.now() - 60_000;
     const skillFileA = join(daemonA.skillsFolder, "foo", "SKILL.md");
     const skillFileB = join(daemonB.skillsFolder, "foo", "SKILL.md");
@@ -1116,14 +1263,69 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
 
     // Edit the skill on machine B with a strictly later modification time and verify machine A pulls it.
     const v2 = "---\nname: foo\ndescription: End-to-end test skill.\n---\n\n# Foo\n\nUpdated on machine B.\n";
+    const folder = (daemon: DaemonHandle) =>
+      Option.flatMap(machineInLatest(daemon.machine.key), (machine) =>
+        Option.fromUndefinedOr(machine.folders.find((item) => item.path === daemon.skillsFolder && item.enabled)),
+      );
+    if (source === "candidate") {
+      rmSync(skillFileA);
+      mkdirSync(skillFileA);
+      const conflict = await waitFor({
+        check: () => Option.filter(folder(daemonA), (item) => item.state === "attention" && Option.contains(item.recovery, "manual")),
+        label: "machine A reports the directory in place of foo/SKILL.md",
+        timeoutMs: 15_000,
+      });
+      expect(Option.getOrThrow(conflict.detail)).toContain("A folder occupies the file path foo/SKILL.md.");
+      service.refuseNextRepositoryRead.add(daemonA.machine.key);
+      service.refuseNextRepositoryRead.add(daemonB.machine.key);
+      writeFileSync(join(skillFileA, "notes.md"), "keep local");
+    }
+    const beforeOutage = dashboard.snapshots.length;
     writeFileSync(skillFileB, v2);
     utimesSync(skillFileB, new Date(t0 + 20_000), new Date(t0 + 20_000));
+
+    if (source === "candidate") {
+      const waiting = await waitFor({
+        check: () =>
+          Option.filter(
+            folder(daemonB),
+            (item) => service.refuseNextRepositoryRead.size === 0 && item.state === "attention" && Option.contains(item.recovery, "automatic"),
+          ),
+        label: "both daemons encounter a 503 and machine B reports automatic recovery",
+        timeoutMs: 15_000,
+      });
+      expect(Option.getOrThrow(waiting.detail)).toContain("Syncing resumes automatically");
+      expect(readFileSync(skillFileB, "utf8")).toBe(v2);
+      await waitFor({
+        check: () => Option.filter(folder(daemonB), (item) => item.state === "idle" && Option.isNone(item.recovery) && Option.isNone(item.detail)),
+        label: "machine B retries without another edit and clears its warning",
+        timeoutMs: 50_000,
+      });
+      // A later retry could re-report a conflict that disappeared during backoff. Check every intervening snapshot.
+      for (const snapshot of dashboard.snapshots.slice(beforeOutage)) {
+        const machine = Option.getOrThrow(Option.fromUndefinedOr(snapshot.machines.find((item) => item.key === daemonA.machine.key)));
+        const maybeConflict = Option.fromUndefinedOr(machine.folders.find((item) => item.path === daemonA.skillsFolder));
+        expect(Option.getOrThrow(maybeConflict)).toMatchObject({ enabled: true, state: "attention", recovery: Option.some("manual") });
+      }
+      expect(readFileSync(join(skillFileA, "notes.md"), "utf8")).toBe("keep local");
+      rmSync(skillFileA, { recursive: true });
+      writeFileSync(skillFileA, v1);
+      utimesSync(skillFileA, new Date(t0), new Date(t0));
+    }
 
     await waitFor({
       check: () => (existsSync(skillFileA) && readFileSync(skillFileA, "utf8") === v2 ? Option.some(true) : Option.none()),
       label: () => `machine A pulls updated foo/SKILL.md\nA logs:\n${daemonA.logs()}\nB logs:\n${daemonB.logs()}`,
       timeoutMs: 25_000,
     });
+
+    if (source === "candidate") {
+      await waitFor({
+        check: () => Option.filter(folder(daemonA), (item) => item.state === "idle" && Option.isNone(item.recovery) && Option.isNone(item.detail)),
+        label: "machine A clears its conflict after the file is restored",
+        timeoutMs: 10_000,
+      });
+    }
 
     const repoAfterEditRes = await fetch(`${service.endpoint}/skills-repository`, {
       headers: { authorization: `Bearer ${service.devToken}`, [MACHINE_KEY_HEADER]: daemonA.machine.key },
@@ -1166,7 +1368,7 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
     });
     expect(Option.isSome(refused.reason)).toBeTrue();
 
-    // Sign machine B out via the published `skill-sync logout` CLI and verify it goes offline.
+    // Sign machine B out via the matching CLI and verify it goes offline.
     const loggedOut = await runCliCommand({ cliBinary: binaries.cli, args: ["logout"], home: daemonB.home, shimDir });
     expect(loggedOut).toMatchObject({ exitCode: 0 });
     expect(loggedOut.output).toContain("Signed out; the token is revoked.");
@@ -1176,19 +1378,26 @@ test("published @jive-sh/skill-sync daemon and CLI sign in, sync skills across t
       label: "machine B offline after logout",
       timeoutMs: 10_000,
     });
+    if (fileRoutes === "retired") expect(service.retiredRequests).toHaveLength(2);
   } finally {
+    globalThis.fetch = originalFetch;
     if (Option.isSome(maybeDashboard)) maybeDashboard.value.close();
     if (Option.isSome(maybeDaemonA)) await maybeDaemonA.value.stop();
     if (Option.isSome(maybeDaemonB)) await maybeDaemonB.value.stop();
     await service.stop();
     rmSync(root, { recursive: true, force: true });
   }
-}, 60_000);
+}
 
 test("enforces machine-bound tokens, CAS skills-repository heads, Discord bot validation, and Slack logout revocation end-to-end", async () => {
   const organization = "test-org";
   const repository = `${organization}/skills`;
-  const service = startService({ devToken: "devtok", skillsRepository: repository, skillsRepositoryOrganization: organization });
+  const service = startService({
+    devToken: "devtok",
+    skillsRepository: repository,
+    skillsRepositoryOrganization: organization,
+    fileRoutes: "available",
+  });
   const socketsToClose: WebSocket[] = [];
 
   try {
