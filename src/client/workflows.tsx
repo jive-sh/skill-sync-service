@@ -1,9 +1,8 @@
-import { Effect, Equal, Exit, Option, Predicate, pipe } from "effect";
+import { Effect, Equal, Exit, Option, Predicate, Schema, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { z } from "zod";
-import { workflowGraphs, type WorkflowGraph } from "../workflow-graphs";
+import { WorkflowGraphs, type WorkflowGraph } from "../workflow-graphs";
 import { ActivityLegend, Diagram, readWorkflows } from "./activity";
 import "./workflows-tab.css";
 
@@ -20,12 +19,16 @@ function readWindowWorkflowsSource(): Option.Option<WorkflowsSource> {
   return isWorkflowsSource(value) ? Option.some(value) : Option.none();
 }
 
-const catalogResponse = z.object({ graphs: workflowGraphs.nullable(), workflowActivity: z.literal(true).optional() });
+const CatalogResponse = Schema.StructWithRest(
+  Schema.Struct({ graphs: Schema.OptionFromNullOr(WorkflowGraphs), workflowActivity: Schema.optionalKey(Schema.Literal(true)) }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+);
+const decodeCatalogResponse = Schema.decodeUnknownOption(CatalogResponse, { onExcessProperty: "error" });
 const readCatalog = Effect.fn(function* (id: string) {
   const maybeResponse = yield* readWorkflows(id, Option.none());
-  const result = catalogResponse.safeParse(Option.getOrElse(maybeResponse, () => ({})));
-  if (!result.success) return yield* Effect.fail(result.error);
-  return result.data;
+  const maybeCatalog = Option.flatMap(maybeResponse, decodeCatalogResponse);
+  if (Option.isNone(maybeCatalog)) return yield* Effect.fail("Invalid workflow catalogue");
+  return maybeCatalog.value;
 });
 
 // Show each workflow once, including disconnected workflows and cycles with no root.
@@ -70,7 +73,7 @@ function condition(edge: Edge) {
 
 interface LoadedCatalog {
   readonly machine: string;
-  readonly graphs: WorkflowGraph[];
+  readonly graphs: ReadonlyArray<WorkflowGraph>;
   readonly status: string;
   readonly activity: boolean;
 }
@@ -114,7 +117,7 @@ function WorkflowsTab({ source }: { readonly source: WorkflowsSource }) {
     const cancel = Effect.runCallback(pipe(readCatalog(machineId), Effect.provide(FetchHttpClient.layer)), {
       onExit: (exit) => {
         if (!current) return;
-        const maybeGraphs = Exit.isSuccess(exit) ? Option.fromNullOr(exit.value.graphs) : Option.none<WorkflowGraph[]>();
+        const maybeGraphs = Exit.isSuccess(exit) ? exit.value.graphs : Option.none<ReadonlyArray<WorkflowGraph>>();
         const status = !Exit.isSuccess(exit)
           ? "Could not load workflows."
           : Option.isNone(maybeGraphs)
@@ -124,7 +127,7 @@ function WorkflowsTab({ source }: { readonly source: WorkflowsSource }) {
               : "";
         const next: LoadedCatalog = {
           machine: machineId,
-          graphs: Option.getOrElse(maybeGraphs, (): WorkflowGraph[] => []),
+          graphs: Option.getOrElse(maybeGraphs, () => []),
           status,
           activity: Exit.isSuccess(exit) && Option.contains(Option.fromUndefinedOr(exit.value.workflowActivity), true),
         };
@@ -150,7 +153,7 @@ function WorkflowsTab({ source }: { readonly source: WorkflowsSource }) {
   const maybeLoaded = Option.flatMap(maybeMachine, (machine) =>
     machine.online && Option.isSome(maybeCatalog) && maybeCatalog.value.machine === machine.id ? maybeCatalog : Option.none(),
   );
-  const graphs = Option.match(maybeLoaded, { onNone: (): WorkflowGraph[] => [], onSome: (loaded) => loaded.graphs });
+  const graphs = Option.match(maybeLoaded, { onNone: () => [], onSome: (loaded) => loaded.graphs });
   const choices = workflowChoices(graphs);
   const selected = Option.getOrElse(Option.fromUndefinedOr(selections.get(machineId)), () => "");
   const maybeFirstChoice = Option.fromUndefinedOr([...choices.keys()][0]);
