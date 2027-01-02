@@ -1,4 +1,4 @@
-import { Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { creation, type Provider, type Publish } from "./events";
 
 type Discord = Provider<"discord">;
@@ -45,6 +45,7 @@ const encodeHeartbeat = Schema.encodeSync(
 /** A single ordered dispatch stream per organization bot. The checkpoint follows durable enqueue. */
 export class DiscordGateway {
   private maybeSocket: Option.Option<WebSocket> = Option.none();
+  private requireIdentify = false;
   private retry = 0;
   private readonly threads = new Map<string, typeof Channel.Type>();
 
@@ -64,8 +65,9 @@ export class DiscordGateway {
     // The session receives only message and reaction metadata. Changing intents requires a fresh IDENTIFY.
     const intents = 1 | 512 | 1024;
     const key = "gateway:" + JSON.stringify([bot.organization, bot.botId, intents]);
-    let maybeResume = Option.fromUndefinedOr(await this.storage.get<Resume>(key));
-    if (Option.isSome(this.maybeSocket)) return;
+    const retry = this.retry;
+    let maybeResume = this.requireIdentify ? Option.none<Resume>() : Option.fromUndefinedOr(await this.storage.get<Resume>(key));
+    if (Option.isSome(this.maybeSocket) || this.retry !== retry) return;
     const baseUrl = Option.match(maybeResume, { onNone: () => "wss://gateway.discord.gg", onSome: (r) => r.url });
     const ws = this.open(baseUrl + "/?v=10&encoding=json");
     this.maybeSocket = Option.some(ws);
@@ -88,6 +90,7 @@ export class DiscordGateway {
     };
     timer = setTimeout(close, 15000);
     ws.addEventListener("message", (e) => {
+      if (ws.readyState !== 1) return;
       const maybeFrame = Schema.decodeUnknownOption(Frame)(e.data);
       if (Option.isNone(maybeFrame)) return close();
       const { op, s, d, t } = maybeFrame.value;
@@ -140,6 +143,7 @@ export class DiscordGateway {
           const nextResume: Resume = { ...currentResume, sequence: seq };
           maybeResume = Option.some(nextResume);
           await this.storage.put(key, nextResume);
+          this.requireIdentify = false;
         })
         .catch(() => {
           failed = true;
@@ -149,8 +153,8 @@ export class DiscordGateway {
     ws.addEventListener("error", close);
     ws.addEventListener("close", (e) => {
       clearTimeout(timer);
-      pending.then(async () => {
-        if ([4007, 4009].includes(e.code)) await this.storage.delete(key);
+      void pending.then(async () => {
+        if (Option.isNone(this.maybeSocket) || this.maybeSocket.value !== ws) return;
         this.maybeSocket = Option.none();
         const delay = [4004, 4010, 4011, 4012, 4013, 4014].includes(e.code) ? 300000 : 5000;
         this.retry = Math.max(this.retry, Date.now() + delay);
@@ -159,6 +163,15 @@ export class DiscordGateway {
             // Reconnect attempts are retried on the next alarm.
           });
         }, delay);
+        if ([4007, 4009].includes(e.code)) {
+          // Discord requires a new session even if the invalid checkpoint survives deletion.
+          this.requireIdentify = true;
+          try {
+            await this.storage.delete(key);
+          } catch {
+            Effect.runSyncExit(Effect.logWarning(`Could not delete the Discord resume checkpoint after close ${e.code}`));
+          }
+        }
       });
     });
   }
